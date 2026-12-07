@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alertas Back Market</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1d2330; --muted:#6b7280; --line:#e5e7eb; --accent:#111827; --ok:#15803d; --bad:#b91c1c; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b22; --text:#e7e9ee; --muted:#9aa1ad; --line:#2a2f3a; --accent:#e7e9ee; --ok:#4ade80; --bad:#f87171; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1000px; margin:0 auto; padding:24px 16px 60px; }
+  h1 { font-size:22px; margin:0 0 4px; } h2 { font-size:16px; margin:0 0 12px; }
+  .muted { color:var(--muted); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-top:16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:end; }
+  label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); flex:1; min-width:140px; }
+  input { font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); width:100%; }
+  input[type=checkbox] { width:auto; }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); cursor:pointer; }
+  button.primary { background:var(--accent); color:var(--bg); border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:10px 6px; border-bottom:1px solid var(--line); vertical-align:middle; }
+  th { font-size:12px; color:var(--muted); font-weight:600; }
+  td.num { font-variant-numeric:tabular-nums; white-space:nowrap; }
+  td input.target { width:100px; }
+  .name a { color:inherit; } .name .muted { display:block; }
+  .hit { color:var(--ok); font-weight:600; } .err { color:var(--bad); }
+  #toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:var(--accent); color:var(--bg); padding:10px 16px; border-radius:8px; display:none; }
+  .runs li { margin:2px 0; }
+  details summary { cursor:pointer; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Alertas de precio · Back Market</h1>
+  <div class="muted" id="status">Configurá el repositorio para empezar.</div>
+
+  <details class="card" id="cfgBox">
+    <summary><b>Conexión con GitHub</b></summary>
+    <p class="muted">El token se guarda solo en este navegador. Usá un token "fine-grained" limitado a este repositorio con permisos <i>Contents</i> y <i>Actions</i> en lectura y escritura.</p>
+    <div class="row">
+      <label>Usuario de GitHub<input id="owner" placeholder="tu-usuario"></label>
+      <label>Repositorio<input id="repo" placeholder="backmarket-alertas"></label>
+      <label style="flex:2">Token<input id="token" type="password" placeholder="github_pat_..."></label>
+      <button class="primary" onclick="saveCfg()">Guardar y cargar</button>
+    </div>
+  </details>
+
+  <section class="card">
+    <h2>Búsquedas por título y precio máximo</h2>
+    <p class="muted">Escribí lo que buscás como lo dirías (ej. <i>MacBook Pro M1 Pro 16GB RAM</i>) y el precio máximo. El bot busca en Back Market y te avisa de cada publicación que tenga <b>todas</b> esas palabras y cueste menos que el tope. "16 pulgadas" y "16 de RAM" se distinguen solos.</p>
+    <div class="row">
+      <label style="flex:3">Qué buscar<input id="sQuery" placeholder="MacBook Pro M1 Pro 16 pulgadas 32GB RAM"></label>
+      <label>Precio máximo (USD)<input id="sMax" type="number" step="0.01" placeholder="800"></label>
+      <label>Excluir palabras (opcional)<input id="sExclude" placeholder="max, 14in"></label>
+      <button class="primary" onclick="addSearch()">Agregar</button>
+    </div>
+    <details style="margin-top:12px">
+      <summary class="muted">Cargar varias de una vez</summary>
+      <p class="muted">Una por línea, con el formato <code>texto | precio máximo</code>.</p>
+      <textarea id="bulk" rows="5" style="width:100%;font:inherit;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)" placeholder="MacBook Pro M1 Pro 16GB RAM | 600&#10;MacBook Pro M1 Pro 16 pulgadas 32GB RAM | 800"></textarea>
+      <button class="primary" onclick="addBulk()" style="margin-top:8px">Agregar todas</button>
+    </details>
+    <table style="margin-top:12px">
+      <thead><tr><th>Activa</th><th>Búsqueda</th><th>Más barato que coincide</th><th>Máximo</th><th>Excluir</th><th>Tendencia</th><th></th></tr></thead>
+      <tbody id="srows"><tr><td colspan="7" class="muted">Sin búsquedas todavía.</td></tr></tbody>
+    </table>
+    <div class="row" style="justify-content:flex-end;margin-top:8px"><button class="primary" onclick="saveAll()">Guardar cambios</button></div>
+  </section>
+
+  <section class="card">
+    <h2>Agregar producto por link (opcional)</h2>
+    <div class="row">
+      <label style="flex:3">Link del producto en Back Market<input id="newUrl" placeholder="https://www.backmarket.com/en-us/p/..."></label>
+      <label>Nombre (opcional)<input id="newName" placeholder="iPhone 13 128GB"></label>
+      <label>Precio objetivo (USD)<input id="newTarget" type="number" step="0.01" placeholder="350"></label>
+      <button class="primary" onclick="addProduct()">Agregar</button>
+    </div>
+    <p class="muted">Abrí el producto en Back Market, elegí estado/color/capacidad y copiá el link de la barra del navegador.</p>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+      <h2 style="margin:0">Productos vigilados por link</h2>
+      <div class="row">
+        <label style="min-width:auto;flex:none;flex-direction:row;align-items:center">Avisar si baja&nbsp;<input id="drop" type="number" min="1" max="90" style="width:64px">&nbsp;%</label>
+        <button onclick="saveAll()" id="saveBtn" class="primary">Guardar cambios</button>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Activo</th><th>Producto</th><th>Precio actual</th><th>Mínimo visto</th><th>Objetivo</th><th>Tendencia</th><th></th></tr></thead>
+      <tbody id="rows"><tr><td colspan="7" class="muted">Sin datos todavía.</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Ejecución</h2>
+    <div class="row">
+      <button onclick="dispatch(false)">Revisar precios ahora</button>
+      <button onclick="dispatch(true)">Mandar mensaje de prueba a Telegram</button>
+      <button onclick="loadAll()">Recargar</button>
+    </div>
+    <ul class="runs muted" id="runs"></ul>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let cfg = JSON.parse(localStorage.getItem("bm_cfg") || "{}");
+let products = null, productsSha = null, state = {};
+
+// Si está en GitHub Pages (usuario.github.io/repo) completa solo usuario y repo.
+if (!cfg.owner && location.hostname.endsWith(".github.io")) {
+  cfg.owner = location.hostname.split(".")[0];
+  cfg.repo = location.pathname.split("/").filter(Boolean)[0] || "";
+}
+$("owner").value = cfg.owner || ""; $("repo").value = cfg.repo || ""; $("token").value = cfg.token || "";
+if (!cfg.token) $("cfgBox").open = true;
+
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3500); }
+function saveCfg() {
+  cfg = { owner: $("owner").value.trim(), repo: $("repo").value.trim(), token: $("token").value.trim() };
+  localStorage.setItem("bm_cfg", JSON.stringify(cfg));
+  $("cfgBox").open = false; loadAll();
+}
+
+async function gh(path, opts = {}) {
+  const headers = { "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+  if (cfg.token) headers.Authorization = "Bearer " + cfg.token;
+  const r = await fetch(`https://api.github.com/repos/${cfg.owner}/${cfg.repo}${path}`, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+  if (!r.ok) throw new Error(`GitHub ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return r.status === 204 ? null : r.json();
+}
+const b64decode = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g, "")), c => c.charCodeAt(0)));
+const b64encode = s => { const bytes = new TextEncoder().encode(s); let bin = ""; bytes.forEach(b => bin += String.fromCharCode(b)); return btoa(bin); };
+async function readFile(name) { const f = await gh(`/contents/${name}?t=${Date.now()}`); return { data: JSON.parse(b64decode(f.content)), sha: f.sha }; }
+
+async function loadAll() {
+  if (!cfg.owner || !cfg.repo) return;
+  $("status").textContent = "Cargando…";
+  try {
+    const p = await readFile("products.json"); products = p.data; productsSha = p.sha;
+    try { state = (await readFile("state.json")).data; } catch { state = {}; }
+    products.settings = products.settings || {}; products.products = products.products || []; products.searches = products.searches || [];
+    $("drop").value = products.settings.drop_percent ?? 5;
+    render();
+    const m = state._meta || {};
+    $("status").textContent = m.last_run ? `Última revisión: ${new Date(m.last_run).toLocaleString()} · ${m.last_run_checked}/${m.last_run_total} productos leídos` : "Todavía no corrió ninguna revisión.";
+    loadRuns();
+  } catch (e) { $("status").innerHTML = `<span class="err">${e.message}</span>`; }
+}
+
+function fmt(v, cur) { return v == null ? "—" : new Intl.NumberFormat("en-US", { style: "currency", currency: cur || "USD" }).format(v); }
+function spark(hist) {
+  if (!hist || hist.length < 2) return "";
+  const vals = hist.slice(-72).map(h => h[1]), w = 110, h = 28;
+  const min = Math.min(...vals), max = Math.max(...vals), span = max - min || 1;
+  const pts = vals.map((v, i) => `${(i / (vals.length - 1) * w).toFixed(1)},${(h - 2 - (v - min) / span * (h - 4)).toFixed(1)}`).join(" ");
+  return `<svg width="${w}" height="${h}" aria-label="Tendencia de precio"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+}
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function renderSearches() {
+  const tb = $("srows");
+  if (!products.searches.length) { tb.innerHTML = `<tr><td colspan="7" class="muted">Sin búsquedas todavía. Agregá una arriba.</td></tr>`; return; }
+  tb.innerHTML = products.searches.map((q, i) => {
+    const s = state[q.id] || {};
+    const hit = s.last_price != null && q.max_price != null && s.last_price <= q.max_price;
+    const best = s.best_url ? `<a href="${esc(s.best_url)}" target="_blank" rel="noopener">${fmt(s.last_price)}</a>` : (s.last_checked ? "sin coincidencias" : "—");
+    const list = (s.matches || []).map(m => `<li><a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.title)}</a> · ${fmt(m.price)}</li>`).join("");
+    const sub = s.last_error ? `<span class="muted err">${esc(s.last_error)}</span>`
+      : s.last_checked ? `<details><summary class="muted">${(s.matches || []).length} coincidencias de ${s.results} resultados · revisado ${new Date(s.last_checked).toLocaleString()}</summary><ul class="muted">${list}</ul></details>`
+      : `<span class="muted">Pendiente de la primera revisión</span>`;
+    return `<tr>
+      <td><input type="checkbox" ${q.enabled !== false ? "checked" : ""} onchange="products.searches[${i}].enabled=this.checked"></td>
+      <td class="name"><input value="${esc(q.query)}" onchange="products.searches[${i}].query=this.value.trim()">${sub}</td>
+      <td class="num ${hit ? "hit" : ""}">${best}</td>
+      <td><input class="target" type="number" step="0.01" value="${q.max_price ?? ""}" onchange="products.searches[${i}].max_price=this.value===''?null:Number(this.value)"></td>
+      <td><input class="target" value="${esc((q.exclude || []).join(", "))}" onchange="products.searches[${i}].exclude=splitWords(this.value)"></td>
+      <td>${spark(s.history)}</td>
+      <td><button onclick="removeSearch(${i})" title="Quitar">✕</button></td>
+    </tr>`;
+  }).join("");
+}
+const splitWords = v => v.split(",").map(w => w.trim()).filter(Boolean);
+function newSearch(query, max, exclude) {
+  return { id: "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), query, max_price: max, exclude: exclude || [], enabled: true };
+}
+function addSearch() {
+  if (!products) return toast("Primero conectá el repositorio.");
+  const q = $("sQuery").value.trim(), m = $("sMax").value;
+  if (!q || m === "") return toast("Completá qué buscar y el precio máximo.");
+  products.searches.push(newSearch(q, Number(m), splitWords($("sExclude").value)));
+  $("sQuery").value = $("sMax").value = $("sExclude").value = "";
+  render(); saveAll();
+}
+function addBulk() {
+  if (!products) return toast("Primero conectá el repositorio.");
+  const bad = [];
+  $("bulk").value.split("\n").map(l => l.trim()).filter(Boolean).forEach(l => {
+    const m = l.match(/^(.*?)\s*[|;]\s*\$?\s*([\d.,]+)\s*(?:usd)?$/i);
+    if (m) products.searches.push(newSearch(m[1], Number(m[2].replace(/,/g, "")))); else bad.push(l);
+  });
+  $("bulk").value = bad.join("\n");
+  if (bad.length) toast(`No entendí ${bad.length} línea(s); quedaron en el cuadro.`);
+  render(); saveAll();
+}
+function removeSearch(i) { if (confirm("¿Quitar esta búsqueda?")) { products.searches.splice(i, 1); render(); saveAll(); } }
+
+function render() {
+  renderSearches();
+  const tb = $("rows");
+  if (!products.products.length) { tb.innerHTML = `<tr><td colspan="7" class="muted">No hay productos. Agregá uno arriba.</td></tr>`; return; }
+  tb.innerHTML = products.products.map((p, i) => {
+    const s = state[p.id] || {}, cur = s.currency;
+    const hit = s.last_price != null && p.target_price != null && s.last_price <= p.target_price;
+    const sub = s.last_error ? `<span class="muted err">${esc(s.last_error)}</span>` : (s.last_checked ? `<span class="muted">Revisado ${new Date(s.last_checked).toLocaleString()}${s.in_stock === false ? " · sin stock" : ""}</span>` : `<span class="muted">Pendiente de la primera revisión</span>`);
+    return `<tr>
+      <td><input type="checkbox" ${p.enabled !== false ? "checked" : ""} onchange="products.products[${i}].enabled=this.checked"></td>
+      <td class="name"><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name || s.name || p.url)}</a>${sub}</td>
+      <td class="num ${hit ? "hit" : ""}">${fmt(s.last_price, cur)}</td>
+      <td class="num">${fmt(s.lowest_price, cur)}</td>
+      <td><input class="target" type="number" step="0.01" value="${p.target_price ?? ""}" onchange="products.products[${i}].target_price=this.value===''?null:Number(this.value)"></td>
+      <td>${spark(s.history)}</td>
+      <td><button onclick="removeProduct(${i})" title="Quitar">✕</button></td>
+    </tr>`;
+  }).join("");
+}
+
+function addProduct() {
+  if (!products) return toast("Primero conectá el repositorio.");
+  const url = $("newUrl").value.trim();
+  if (!/^https:\/\/www\.backmarket\.[a-z.]+\//.test(url)) return toast("Pegá un link de backmarket.com");
+  const t = $("newTarget").value;
+  products.products.push({ id: "p" + Date.now().toString(36), name: $("newName").value.trim() || null, url, target_price: t === "" ? null : Number(t), alert_on_drop: true, enabled: true });
+  $("newUrl").value = $("newName").value = $("newTarget").value = "";
+  render(); saveAll();
+}
+function removeProduct(i) { if (confirm("¿Quitar este producto?")) { products.products.splice(i, 1); render(); saveAll(); } }
+
+async function saveAll() {
+  if (!products) return;
+  if (!cfg.token) return toast("Falta el token de GitHub.");
+  products.settings.drop_percent = Number($("drop").value) || 5;
+  $("saveBtn").disabled = true;
+  try {
+    const r = await gh("/contents/products.json", { method: "PUT", body: JSON.stringify({ message: "Actualizar productos desde la web", content: b64encode(JSON.stringify(products, null, 2) + "\n"), sha: productsSha }) });
+    productsSha = r.content.sha;
+    toast("Guardado. La revisión empieza en unos segundos.");
+    setTimeout(loadRuns, 4000);
+  } catch (e) { toast(e.message); if (String(e.message).includes("409")) loadAll(); }
+  finally { $("saveBtn").disabled = false; }
+}
+
+async function dispatch(test) {
+  if (!cfg.token) return toast("Falta el token de GitHub.");
+  try {
+    await gh("/actions/workflows/monitor.yml/dispatches", { method: "POST", body: JSON.stringify({ ref: "main", inputs: { test_telegram: String(test) } }) });
+    toast(test ? "Mensaje de prueba en camino." : "Revisión iniciada. Tarda 1 o 2 minutos.");
+    setTimeout(loadRuns, 4000);
+  } catch (e) { toast(e.message); }
+}
+
+async function loadRuns() {
+  try {
+    const r = await gh("/actions/workflows/monitor.yml/runs?per_page=5");
+    const label = { success: "✅", failure: "❌", cancelled: "⏹" };
+    $("runs").innerHTML = r.workflow_runs.map(w => `<li>${w.status === "completed" ? (label[w.conclusion] || w.conclusion) : "⏳"} ${new Date(w.created_at).toLocaleString()} · ${esc(w.event)} · <a href="${w.html_url}" target="_blank" rel="noopener">ver</a></li>`).join("") || "<li>Sin ejecuciones todavía.</li>";
+  } catch { /* sin permisos de Actions: no pasa nada */ }
+}
+
+loadAll();
+</script>
+</body>
+</html>
