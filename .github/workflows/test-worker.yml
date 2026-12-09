@@ -1,13 +1,17 @@
-name: Test worker (runner self-hosted en la Mac)
+name: Monitor (runner self-hosted en la Mac)
 
 # Fase 5 — el runner alojado por GitHub (IP de datacenter) recibe 403 / Turnstile en la búsqueda, así que el monitor corre
 # en un runner self-hosted en la Mac del usuario (IP residencial, Google Chrome real, sesión de macOS iniciada).
-# Sin `schedule`: no corre solo. Disparar desde Actions → "Test worker" → Run workflow.
+# Se ejecuta cada hora (schedule) y a mano (Actions → Run workflow).
+# Envío real: manual → input `send_alerts` (false por defecto). Programado → solo si la variable del repo MONITOR_SEND_ALERTS vale
+# 'true' (Settings → Secrets and variables → Actions → Variables). Sin esa variable, las corridas programadas son SIMULACIÓN.
 #
 # Requisitos en la Mac: sesión iniciada (Chrome se abre visible), sin suspensión, Google Chrome en /Applications y el runner
 # en ejecución (ver PLAN.md, Fase 5). SEGURIDAD: un runner self-hosted ejecuta código del repo en tu máquina; este workflow
-# solo se dispara a mano (workflow_dispatch). No agregar triggers `pull_request`/`pull_request_target` mientras el repo sea público.
+# solo se dispara por schedule/workflow_dispatch. No agregar triggers `pull_request`/`pull_request_target` mientras el repo sea público.
 on:
+  schedule:
+    - cron: "7 * * * *" # cada hora, minuto 7 (evita la congestión de :00; GitHub puede retrasarlo unos minutos)
   workflow_dispatch:
     inputs:
       send_alerts:
@@ -26,6 +30,8 @@ jobs:
   worker:
     runs-on: [self-hosted, macOS]
     timeout-minutes: 15
+    env:
+      SEND_ALERTS: ${{ (github.event_name == 'workflow_dispatch' && inputs.send_alerts) || (github.event_name == 'schedule' && vars.MONITOR_SEND_ALERTS == 'true') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -43,7 +49,7 @@ jobs:
           DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          REQUIRE_TELEGRAM: ${{ inputs.send_alerts && '1' || '0' }}
+          REQUIRE_TELEGRAM: ${{ env.SEND_ALERTS == 'true' && '1' || '0' }}
         run: npm run env:check
 
       # macOS ya tiene Chrome instalado: no hay Xvfb ni instalación de dependencias de sistema.
@@ -64,7 +70,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MONITOR_VERBOSE: "1"
           CHALLENGE_WAIT_MS: "90000" # margen para resolver el challenge a mano si aparece y estás frente a la Mac
-          MONITOR_DRY_RUN: ${{ inputs.send_alerts && '0' || '1' }}
+          MONITOR_DRY_RUN: ${{ env.SEND_ALERTS == 'true' && '0' || '1' }}
         run: |
           export CHROME_PROFILE_DIR="$HOME/.backmarket-alertas/chrome-profile"
           mkdir -p "$CHROME_PROFILE_DIR"
