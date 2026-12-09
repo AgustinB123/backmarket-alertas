@@ -56,6 +56,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MONITOR_VERBOSE: "1"
+          CHALLENGE_WAIT_MS: "45000"
           MONITOR_DRY_RUN: ${{ inputs.send_alerts && '0' || '1' }}
         run: xvfb-run -a --server-args="-screen 0 1366x900x24" npm run monitor
 

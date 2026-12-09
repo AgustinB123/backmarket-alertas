@@ -88,18 +88,41 @@ async function main() {
 
   const searchUrl = `${BASE}/en-us/search?q=${encodeURIComponent(query)}`;
   let mainStatus: number | null = null;
-  const leftChallenge = () => page.waitForURL((u) => !u.pathname.includes("/testchallengepage"), { timeout: 15000 }).catch(() => {});
+  // Cloudflare Turnstile redirige a /testchallengepage y, si el navegador es aceptado, vuelve solo a la página pedida.
+  // El tiempo que tarda varía (en una Mac a veces >15 s; en un runner de datacenter más), así que la espera es configurable.
+  const CHALLENGE_WAIT_MS = Number(process.env.CHALLENGE_WAIT_MS ?? 15000);
+  const onChallenge = () => page.url().includes("/testchallengepage");
+  let hadChallenge = false;
+  const leftChallenge = async (label: string) => {
+    if (!onChallenge()) return;
+    hadChallenge = true;
+    const t0 = Date.now();
+    await page.waitForURL((u) => !u.pathname.includes("/testchallengepage"), { timeout: CHALLENGE_WAIT_MS }).catch(() => {});
+    console.error(`[challenge:${label}] ${onChallenge() ? "NO se resolvió" : "resuelto"} tras ${Date.now() - t0} ms (límite ${CHALLENGE_WAIT_MS} ms)`);
+  };
+  const humanPause = (min = 2000, spread = 2500) => page.waitForTimeout(min + Math.random() * spread);
   try {
     const home = await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 });
     console.error(`[home] HTTP ${home?.status()}`);
-    await leftChallenge();
-    if (page.url().includes("/testchallengepage")) throw new Error("Sigue en /testchallengepage tras 15s");
-    await page.waitForTimeout(2000);
+    await leftChallenge("home");
+    if (onChallenge()) throw new Error(`Sigue en /testchallengepage tras ${CHALLENGE_WAIT_MS} ms`);
+    await humanPause();
     await page.getByRole("button", { name: /accept|agree|allow all/i }).first().click({ timeout: 3000 }).catch(() => {});
-    const res = await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
-    mainStatus = res?.status() ?? null;
-    await leftChallenge();
-    if (page.url().includes("/testchallengepage")) mainStatus = 403;
+    let res = await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
+    console.error(`[search] respuesta inicial HTTP ${res?.status()}`);
+    await leftChallenge("search");
+    if (onChallenge()) {
+      // Un reintento: volver a la home (la cookie de Cloudflare ya pudo emitirse) y repetir la búsqueda.
+      console.error("[search] challenge persistente: reintentando una vez desde la home");
+      await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
+      await leftChallenge("home-reintento");
+      await humanPause(3000, 3000);
+      res = await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
+      console.error(`[search-reintento] respuesta inicial HTTP ${res?.status()}`);
+      await leftChallenge("search-reintento");
+    }
+    // El 403 inicial puede ser la página del challenge ya superado: el estado real es el de la página final.
+    mainStatus = onChallenge() ? 403 : hadChallenge ? 200 : (res?.status() ?? null);
     console.error(`[search] HTTP ${mainStatus} ${page.url()}`);
     await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
     await page.waitForTimeout(2000);
