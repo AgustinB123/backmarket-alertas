@@ -30,20 +30,22 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
 
 ## 3. Plan de Ejecución por Fases
 
-### Fase 1: Prueba de Concepto (PoC) del Scraper en Local _(Primer paso obligatorio)_
+### Fase 1: Prueba de Concepto (PoC) del Scraper en Local ✅ _COMPLETADA_
 
 - **Objetivo:** Verificar si es posible consultar `https://www.backmarket.com/en-us` sin bloqueos (`403` / captcha / challenge) y extraer datos reales.
-- **Tareas:**
-  1. Inicializar el proyecto en `AgustinB123/backmarket-alertas` y configurar `CLAUDE.md` con reglas de trabajo para Claude Code.
-  2. Crear un script aislado de prueba (ej. `scripts/poc-backmarket.ts` o `.py`) usando **Playwright**.
-  3. Ejecutar una búsqueda de prueba (ej. `"MacBook Pro M1 Pro"`).
-  4. Extraer por ítem:
-     - Nombre / título del producto
-     - Precio numérico en USD
-     - Condición / estado (si está disponible)
-     - URL directa del producto en Back Market
-  5. Imprimir el resultado en consola/JSON y documentar si hay bloqueos o estructura dinámica que requiera ajustes de headers, espera de red o proxy.
-- **Criterio de salida:** Obtener al menos un listado real de productos con nombre, precio y link directo funcionando desde local.
+- **Resultado:** `scripts/poc-backmarket.ts` extrae **136 listings válidos (44 productos, 0 descartados)** para `"MacBook Pro M1 Pro"`, con precios de **$679 a $3,899 USD**, condiciones `Fair`/`Good`/`Excellent`/`Premium`, título y URL directa. Hoy ninguno cumple `<= $600`.
+- **Acceso (hallazgos):**
+  - Chromium headless de Playwright → **403** + redirección a `/testchallengepage` (Cloudflare Turnstile). No es DataDome.
+  - **Funciona:** Google Chrome real (`channel: "chrome"`), `headless: false`, perfil persistente `debug/chrome-profile` (`launchPersistentContext`) y `--disable-blink-features=AutomationControlled`. La home devuelve 403 un instante y el challenge se resuelve solo (espera de hasta 15 s a salir de `/testchallengepage`).
+- **Cómo se extraen los datos (por orden de prioridad):**
+  1. **Semillas vía Algolia:** `search.backmarket.com/1/indexes/*/queries`, índice `prod_us_index_backbox_model_en-us`. Devuelve solo ~6 hits (uno por modelo/familia) con `title`, `price` (mínimo), `backbox_grade_label` y `link_grade_v2.href`. Sirve para obtener los `uuid` iniciales; no basta como listado.
+  2. **`GET /product-page/products/{uuid}/pickers`**, ejecutado con `fetch` desde la página (reutiliza las cookies del perfil persistente). Se recorre `pickerGroups`:
+     - `grades`: condición (`Fair`, `Good`, `Excellent`, `Premium`) con `price.amount`, `available` y `acquirable` → un listing por condición.
+     - `screen_size`, `processor_type_and_graphic_card`, `memory`, `storage`, `color`: variantes vecinas (`productId` + `slug` + precio) que alimentan un recorrido BFS filtrado por la query.
+     - URL del listing: `https://www.backmarket.com/en-us/p/{slug}/{uuid}?l={grado}` (`l`: Fair=12, Good=11, Excellent=10, Premium=9).
+  3. **DOM:** solo fallback. Las tarjetas de `/search` son de *familia* con precio "desde", por lo que se marcan `valid: false` y no se tratan como listings directos.
+- **Limitaciones conocidas (pasan a Fase 2):** títulos de variantes derivados del slug (RAM como número suelto, ej. `16 Standard Display`), tope de 40 productos en el recorrido y solo el mejor precio por producto/condición.
+- **Evidencia local (ignorada por git):** `debug/poc-results.json`, `debug/network-json.json`, `debug/blocked.png|html` (solo si hay bloqueo).
 
 ### Fase 2: Motor de Coincidencia (Matching) y Modelo de Datos en Supabase
 
@@ -57,6 +59,13 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
      - Ejemplo B: `search_query = "MacBook Pro M1 Pro"`, `required_terms = ["32GB"]`, `max_price_usd = 800`.
   3. Definir regla anti-spam de notificación:
      - Notificar si `price_usd <= max_price_usd` y (`last_notified_price_usd` es `NULL` o `price_usd < last_notified_price_usd`).
+  4. **Normalizar especificaciones** (RAM, SSD, chip, pantalla, condición) en campos estructurados (`ram_gb`, `storage_gb`, `chip`, `screen_inch`):
+     - Los títulos de Algolia traen `16GB RAM`, pero los derivados del slug traen la RAM como número suelto (ej. `... 16 Standard Display`, `... 512 Ssd ...`). No se puede hacer matching de `16GB`/`32GB` sobre ese texto.
+     - Usar los datos de `pickers` como fuente de verdad: el grupo `memory` (label `16 GB`/`32 GB`), `storage`, `processor_type_and_graphic_card` y `screen_size` indican las specs del `productId` seleccionado. Complementar con normalización de texto (regex sobre título/slug) como respaldo.
+     - Validar con listings reales de `debug/poc-results.json` (p. ej. que `required_terms = ["16GB"]` y `["32GB"]` clasifiquen bien los 136 listings).
+  5. **Revisar el recorrido de variantes** (`MAX_PRODUCTS = 40`):
+     - Medir cuántos productos se descubren antes del corte y si el tope deja variantes sin cubrir (p. ej. 32GB); ajustar el límite o priorizar variantes que coincidan con `required_terms`.
+     - Documentar el alcance: se captura el **mejor precio por producto/variante y condición**, no todas las ofertas de distintos vendedores.
 
 ### Fase 3: Interfaz Web en React + TypeScript + Vite + Tailwind CSS v4
 
@@ -90,9 +99,18 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
   1. Configurar **GitHub Actions** (`.github/workflows/monitor.yml`) con schedule cada 1 hora (`0 * * * *`) y disparador manual (`workflow_dispatch`).
   2. Cargar secretos en GitHub Actions (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, y variables de scraping si aplican).
   3. Desplegar el frontend en **Vercel** conectado a `AgustinB123/backmarket-alertas`.
-  4. Verificar en logs de GitHub Actions y Supabase una corrida completa de punta a punta (búsqueda -> guardado -> alerta Telegram -> no duplicado en la siguiente hora sin baja de precio).
+  4. **Riesgo a validar ANTES de cerrar la automatización:** el acceso funciona con Chrome real, visible y con perfil persistente. Un runner de GitHub Actions no tiene pantalla ni sesión persistente, usa IPs de datacenter y Cloudflare Turnstile podría bloquearlo. Probar en un workflow de prueba (`xvfb-run` + Chrome instalado, caché del perfil, o `playwright-extra`/`patchright`). Si falla, alternativas: runner self-hosted (Mac local o VPS con proxy residencial) o ejecutar el cron en la máquina local.
+  5. Verificar en logs de GitHub Actions y Supabase una corrida completa de punta a punta (búsqueda -> guardado -> alerta Telegram -> no duplicado en la siguiente hora sin baja de precio).
 
 ---
+
+## 3.1 Regla transversal: variantes cosméticas especiales
+
+Back Market publica variantes con nota cosmética en el título, p. ej. `"Ugly MacBook Pro (2021, M1 series) with sticker marks"` o `"MacBook Pro With sticker marks (2021) 14-inch - Apple M1 Pro ..."`. Suelen tener **los precios más bajos** (por debajo de $600–$700 USD; en la PoC, el mínimo de $679 fue un `With sticker marks`).
+
+- **No descartarlas** en ninguna etapa (semillas Algolia, recorrido de variantes `pickers`, normalizador, matcher) por contener `Ugly` o `with sticker marks` al inicio o en medio del título. Solo se excluyen si el usuario las agrega a `excluded_terms` de una regla.
+- El normalizador (`ram_gb`, `storage_gb`, `chip`, `screen_inch`) debe tolerar prefijos y notas cosméticas, y extraer `cosmetic_note` (`"ugly"`, `"with sticker marks"`; ambas si aplica) para mostrarlo claro en la alerta de Telegram (Fase 4) y en la tabla (Fase 3). Se persiste en `listings.cosmetic_note`.
+- Los slugs de estas variantes tienen otro formato (p. ej. `macbook-pro-14-space-gray-2021-512-ssd-m1-pro-...-16-standard-display`); el parseo de specs usa título + slug.
 
 ## 4. Variables de Entorno Previstas
 

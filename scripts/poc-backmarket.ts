@@ -1,0 +1,233 @@
+import { chromium, type Page, type Response } from "playwright";
+import { mkdir, writeFile } from "node:fs/promises";
+
+const BASE = "https://www.backmarket.com";
+const query = process.argv[2] ?? "MacBook Pro M1 Pro";
+const DEBUG_DIR = "debug";
+const MAX_PRODUCTS = 40; // tope de productos (uuid) a explorar vía pickers
+
+interface Listing {
+  title: string;
+  priceUsd: number | null;
+  condition: string | null;
+  url: string;
+  productId: string | null;
+  source: "pickers" | "algolia" | "dom-family-tile";
+  valid: boolean;
+  invalidReason?: string;
+}
+
+const GRADE_CODES: Record<string, number> = { Fair: 12, Good: 11, Excellent: 10, Premium: 9 };
+const parseUsd = (v: unknown): number | null => {
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.replace(/[^0-9.]/g, "")) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+const titleFromSlug = (slug: string) =>
+  slug.split("-").map((w) => (/^\d/.test(w) || w.length <= 2 ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1))).join(" ");
+
+// La query debe aparecer en orden (como subsecuencia de palabras) dentro del slug.
+const matchesQuery = (slug: string) => {
+  const words = slug.toLowerCase().split("-");
+  let i = 0;
+  for (const t of query.toLowerCase().split(/\s+/)) {
+    const j = words.indexOf(t, i);
+    if (j === -1) return false;
+    i = j + 1;
+  }
+  return true;
+};
+
+const validate = (l: Listing): Listing => {
+  if (l.priceUsd == null) return { ...l, valid: false, invalidReason: "sin precio numérico" };
+  if (!/^https:\/\/www\.backmarket\.com\/en-us\/p\/.+\/[0-9a-f-]{36}/.test(l.url) && l.source !== "dom-family-tile")
+    return { ...l, valid: false, invalidReason: "URL de listing inválida" };
+  if (l.source === "dom-family-tile") return { ...l, valid: false, invalidReason: "tarjeta de familia (precio 'desde'), no es un listing" };
+  return { ...l, valid: true };
+};
+
+async function pickers(page: Page, productId: string, grade = 12) {
+  return page.evaluate(
+    async ({ id, grade }) => {
+      const r = await fetch(
+        `/product-page/products/${id}/pickers?cheapest_for_first_picker=true&grade=${grade}&premium_grade=true&show_out_of_stock_grade_aliases=true`,
+        { headers: { accept: "application/json" } },
+      );
+      return r.ok ? await r.json() : { error: r.status };
+    },
+    { id: productId, grade },
+  );
+}
+
+async function main() {
+  await mkdir(DEBUG_DIR, { recursive: true });
+  const context = await chromium.launchPersistentContext(`${DEBUG_DIR}/chrome-profile`, {
+    channel: "chrome",
+    headless: false,
+    viewport: { width: 1366, height: 850 },
+    locale: "en-US",
+    args: ["--disable-blink-features=AutomationControlled"],
+  });
+  const page = context.pages()[0] ?? (await context.newPage());
+
+  const netLog: { url: string; status: number; size: number; body: unknown }[] = [];
+  const algoliaHits: any[] = [];
+  const statuses: { url: string; status: number }[] = [];
+  page.on("response", async (res: Response) => {
+    const url = res.url();
+    if (res.request().resourceType() === "document") statuses.push({ url, status: res.status() });
+    if (!(res.headers()["content-type"] ?? "").includes("json")) return;
+    // Solo APIs relevantes: búsqueda (Algolia) y product-page. Se descartan reviews, trackers, banners.
+    if (!/search\.backmarket\.com|\/product-page\/products\//.test(url)) return;
+    try {
+      const body = await res.json();
+      netLog.push({ url, status: res.status(), size: JSON.stringify(body).length, body });
+      if (url.includes("search.backmarket.com"))
+        for (const r of (body as any).results ?? []) if (/backbox_model/.test(r.index)) algoliaHits.push(...(r.hits ?? []));
+    } catch {}
+  });
+
+  const searchUrl = `${BASE}/en-us/search?q=${encodeURIComponent(query)}`;
+  let mainStatus: number | null = null;
+  const leftChallenge = () => page.waitForURL((u) => !u.pathname.includes("/testchallengepage"), { timeout: 15000 }).catch(() => {});
+  try {
+    const home = await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 });
+    console.error(`[home] HTTP ${home?.status()}`);
+    await leftChallenge();
+    if (page.url().includes("/testchallengepage")) throw new Error("Sigue en /testchallengepage tras 15s");
+    await page.waitForTimeout(2000);
+    await page.getByRole("button", { name: /accept|agree|allow all/i }).first().click({ timeout: 3000 }).catch(() => {});
+    const res = await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
+    mainStatus = res?.status() ?? null;
+    await leftChallenge();
+    if (page.url().includes("/testchallengepage")) mainStatus = 403;
+    console.error(`[search] HTTP ${mainStatus} ${page.url()}`);
+    await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
+    await page.waitForTimeout(2000);
+  } catch (e) {
+    console.error("[error] navegación:", (e as Error).message);
+  }
+
+  const all: Listing[] = [];
+
+  // 1) Semillas: hits de Algolia (cada hit = un producto/uuid con su mejor precio).
+  const seeds = new Map<string, { slug: string; title: string }>();
+  for (const h of algoliaHits) {
+    const p = h.link_grade_v2?.params;
+    if (!p?.uuid) continue;
+    all.push(
+      validate({
+        title: h.title,
+        priceUsd: parseUsd(h.price),
+        condition: h.backbox_grade_label ?? null,
+        url: String(h.link_grade_v2.href).split("?")[0] + `?l=${h.backbox_grade_value}`,
+        productId: p.uuid,
+        source: "algolia",
+        valid: true,
+      }),
+    );
+    if (matchesQuery(p.slugV2)) seeds.set(p.uuid, { slug: p.slugV2, title: h.title });
+  }
+
+  // 2) BFS por /pickers: por producto, todas las condiciones con precio; y variantes vecinas (RAM, SSD, chip, color, pantalla).
+  const queue = [...seeds.keys()];
+  const seen = new Set<string>();
+  while (queue.length && seen.size < MAX_PRODUCTS && mainStatus === 200) {
+    const id = queue.shift()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const data = await pickers(page, id);
+    if (data.error || !data.pickerGroups) {
+      console.error(`[pickers] ${id} -> ${data.error ?? "sin pickerGroups"}`);
+      continue;
+    }
+    const groups: any[] = data.pickerGroups;
+    const grades = groups.find((g) => g.id === "grades")?.items ?? [];
+    const self = groups.flatMap((g) => g.items).find((i) => i.productId === id && i.slug);
+    const slug: string | undefined = self?.slug;
+    if (!slug) continue;
+    const title = seeds.get(id)?.title ?? titleFromSlug(slug);
+    for (const g of grades) {
+      if (!g.available || !g.acquirable) continue;
+      const code = g.parameters?.grade?.value ?? GRADE_CODES[g.label];
+      all.push(
+        validate({
+          title,
+          priceUsd: parseUsd(g.price?.amount),
+          condition: g.label ?? null,
+          url: `${BASE}/en-us/p/${slug}/${id}?l=${code}`,
+          productId: id,
+          source: "pickers",
+          valid: true,
+        }),
+      );
+    }
+    for (const g of groups.filter((g) => g.id !== "grades"))
+      for (const it of g.items)
+        if (it.productId && it.available && it.slug && matchesQuery(it.slug) && !seen.has(it.productId)) queue.push(it.productId);
+  }
+
+  // 3) Fallback DOM (tarjetas de familia) solo si no hubo nada de Algolia.
+  if (all.length === 0) {
+    const tiles: { title: string; price: number; url: string }[] = await page.evaluate(() => {
+      const seenU = new Set<string>();
+      const out: any[] = [];
+      document.querySelectorAll<HTMLAnchorElement>('a[href*="/p/"]').forEach((a) => {
+        const href = a.href.split("?")[0];
+        const m = a.closest("div")?.parentElement?.innerText.match(/\$\s?([\d,]+(?:\.\d{2})?)/);
+        if (seenU.has(href) || !m) return;
+        seenU.add(href);
+        out.push({ title: a.getAttribute("aria-label") || a.innerText.split("\n")[0], price: Number(m[1].replace(/,/g, "")), url: href });
+      });
+      return out;
+    });
+    for (const t of tiles)
+      all.push(validate({ title: t.title, priceUsd: t.price, condition: null, url: t.url, productId: null, source: "dom-family-tile", valid: true }));
+  }
+
+  // Dedup por URL (conserva el de pickers sobre el de algolia).
+  const byUrl = new Map<string, Listing>();
+  for (const l of all) {
+    const key = l.url.split("?")[0] + "|" + (l.condition ?? "");
+    const prev = byUrl.get(key);
+    if (!prev || (prev.source !== "pickers" && l.source === "pickers")) byUrl.set(key, l);
+  }
+  const results = [...byUrl.values()];
+  const listings = results.filter((l) => l.valid).sort((a, b) => a.priceUsd! - b.priceUsd!);
+  const discarded = results.filter((l) => !l.valid);
+
+  const html = await page.content();
+  const blockedSignals = [
+    mainStatus === 403 && "HTTP 403",
+    /datadome/i.test(html) && "DataDome",
+    page.url().includes("/testchallengepage") && "Cloudflare challenge",
+  ].filter(Boolean) as string[];
+  if (blockedSignals.length || listings.length === 0) {
+    await page.screenshot({ path: `${DEBUG_DIR}/blocked.png` });
+    await writeFile(`${DEBUG_DIR}/blocked.html`, html);
+    console.error(`[bloqueo?] señales=${blockedSignals.join(",") || "ninguna"} listings=${listings.length} HTTP=${mainStatus}`);
+  }
+
+  await writeFile(`${DEBUG_DIR}/network-json.json`, JSON.stringify(netLog, null, 2));
+  const output = {
+    query,
+    searchUrl,
+    httpStatus: mainStatus,
+    blocked: blockedSignals.length > 0,
+    blockedSignals,
+    diagnostics: { networkJsonSaved: netLog.length, algoliaHits: algoliaHits.length, seedProducts: seeds.size, productsExplored: seen.size, documentStatuses: statuses.slice(0, 8) },
+    totalListings: listings.length,
+    totalDiscarded: discarded.length,
+    listings,
+    discarded,
+  };
+  await writeFile(`${DEBUG_DIR}/poc-results.json`, JSON.stringify(output, null, 2));
+  const slim = (l: Listing) => ({ title: l.title, priceUsd: l.priceUsd, condition: l.condition, url: l.url });
+  console.log(JSON.stringify({ ...output, listings: listings.slice(0, 12).map(slim), discarded: discarded.slice(0, 5) }, null, 2));
+  console.error(`[final] URL=${page.url()} status=${mainStatus}`);
+  await context.close();
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

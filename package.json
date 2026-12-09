@@ -1,0 +1,16 @@
+{
+  "name": "backmarket-alertas",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "poc": "tsx scripts/poc-backmarket.ts",
+    "verify:phase2": "tsx scripts/verify-phase2.ts"
+  },
+  "dependencies": {
+    "@types/node": "^26.6.11",
+    "playwright": "^1.65.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
