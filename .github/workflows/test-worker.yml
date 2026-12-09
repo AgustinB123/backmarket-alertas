@@ -32,6 +32,16 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
+      # Falla en segundos (antes de instalar Chrome) si un secreto falta o está mal pegado. No imprime valores.
+      - name: Verificar secretos y conexión a Neon
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REQUIRE_TELEGRAM: ${{ inputs.send_alerts && '1' || '0' }}
+        run: npm run env:check
+
       - name: Instalar Google Chrome y Xvfb
         run: |
           npx playwright install --with-deps chrome

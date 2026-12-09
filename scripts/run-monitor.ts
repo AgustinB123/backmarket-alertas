@@ -1,3 +1,5 @@
+import { checkDatabaseUrl } from "../src/db.js";
+import { missingTelegramVars } from "../src/telegram.js";
 import { pool } from "../server/repo.js";
 import { runScanPass } from "../server/scan.js";
 
@@ -10,6 +12,18 @@ import { runScanPass } from "../server/scan.js";
  */
 const dryRun = process.argv.includes("--dry-run") || process.env.MONITOR_DRY_RUN === "1";
 process.env.MONITOR_VERBOSE ??= "1";
+
+// Preflight: validar la configuración ANTES de abrir Chrome. Nunca se imprimen valores.
+const db = checkDatabaseUrl("DATABASE_URL");
+if (!db.ok) {
+  console.error(`Configuración inválida: ${db.problem}`);
+  process.exit(1);
+}
+if (db.fixes.length) console.log(`Aviso: DATABASE_URL traía ${db.fixes.join(", ")}; se limpió automáticamente (conviene corregir el secreto).`);
+if (!dryRun && missingTelegramVars().length) {
+  console.error(`Configuración inválida: faltan ${missingTelegramVars().join(", ")} (necesarias para enviar alertas; usá --dry-run para simular).`);
+  process.exit(1);
+}
 
 console.log(`Inicio de pasada ${dryRun ? "(SIMULACIÓN: no se envía a Telegram)" : "(REAL: puede enviar alertas a Telegram)"}`);
 const t0 = Date.now();

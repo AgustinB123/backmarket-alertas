@@ -1,4 +1,4 @@
-import "./env.js";
+import { cleanEnvValue } from "./env.js";
 import type { ListingRow } from "./types.js";
 
 /** Envío a Telegram (Bot API). Credenciales solo desde el entorno; el token nunca se imprime ni viaja en errores. */
@@ -11,13 +11,13 @@ export interface TelegramConfig {
 }
 
 export function telegramConfig(): TelegramConfig | null {
-  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  const chatId = process.env.TELEGRAM_CHAT_ID?.trim();
+  const token = cleanEnvValue(process.env.TELEGRAM_BOT_TOKEN, "TELEGRAM_BOT_TOKEN").value;
+  const chatId = cleanEnvValue(process.env.TELEGRAM_CHAT_ID, "TELEGRAM_CHAT_ID").value;
   return token && chatId ? { token, chatId } : null;
 }
 
 export const missingTelegramVars = (): string[] =>
-  ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"].filter((k) => !process.env[k]?.trim());
+  ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"].filter((k) => !cleanEnvValue(process.env[k], k).value);
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD" });

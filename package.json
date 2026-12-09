@@ -12,6 +12,7 @@
     "telegram:test": "tsx scripts/telegram-test.ts",
     "alerts:dry-run": "tsx scripts/alerts-dry-run.ts",
     "monitor": "tsx scripts/run-monitor.ts",
+    "env:check": "tsx scripts/check-env.ts",
     "verify:alerts": "tsx scripts/verify-alerts.ts",
     "dev": "vite",
     "build": "tsc -p . && vite build",
