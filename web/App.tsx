@@ -68,7 +68,7 @@ export function App() {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold">BackMarket Alertas</h1>
-          <p className="text-sm text-slate-500">Reglas de precio y listings de backmarket.com/en-us · {underTotal} bajo el límite</p>
+          <p className="text-sm text-slate-500">Reglas guardadas en Neon · resultados del último escaneo de backmarket.com/en-us · {underTotal} bajo el límite</p>
         </div>
         <div className="flex gap-2">
           <button onClick={() => void refresh()} disabled={loading} className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm hover:bg-slate-50 disabled:opacity-50">
@@ -89,9 +89,18 @@ export function App() {
       {scan && (scan.running || scan.steps.length > 0 || scan.error) && (
         <div className={`rounded-lg border px-4 py-3 text-sm ${scan.error ? "border-red-200 bg-red-50 text-red-800" : "border-indigo-200 bg-indigo-50 text-indigo-900"}`}>
           <p className="font-medium">
-            {scan.running ? "Escaneo en curso (se abre una ventana de Chrome; no la cierres)…" : scan.error ? "El escaneo falló" : `Escaneo terminado · ${scan.upserted} listings guardados`}
+            {scan.running ? "Escaneo en curso (se abre una ventana de Chrome; no la cierres)…" : scan.error ? "El escaneo falló" : `Escaneo terminado · ${scan.matched} resultados cumplen alguna regla`}
           </p>
           <ul className="mt-1 list-inside list-disc text-xs">{scan.steps.map((s, i) => <li key={i}>{s}</li>)}</ul>
+          {scan.alerts && !scan.running && (
+            <p className="mt-2 text-xs font-medium">
+              {scan.alerts.telegram === "no-configurado"
+                ? "📵 Telegram sin configurar: no se enviaron alertas."
+                : scan.alerts.telegram === "error"
+                  ? `⚠ Alertas no procesadas: ${scan.alerts.error}`
+                  : `📨 Telegram: ${scan.alerts.sent} alertas enviadas${scan.alerts.failed ? `, ${scan.alerts.failed} fallidas` : ""}${scan.alerts.skippedAlreadyNotified ? `, ${scan.alerts.skippedAlreadyNotified} ya notificadas (anti-spam)` : ""}${scan.alerts.deferred ? `, ${scan.alerts.deferred} pendientes` : ""}`}
+            </p>
+          )}
           {scan.error && <p className="mt-1 text-xs">{scan.error}</p>}
         </div>
       )}
@@ -107,26 +116,26 @@ export function App() {
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <p className="font-medium">{r.search_query}</p>
-                    <p className="text-xs text-slate-500">
-                      ≤ {usd(r.max_price_usd)}
-                      {r.required_terms.length > 0 && ` · requiere: ${r.required_terms.join(", ")}`}
+                    <p className="text-xs text-slate-500">máx. {usd(r.max_price_usd)}</p>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      {[r.ram_gb != null && `RAM ${r.ram_gb} GB`, r.storage_gb != null && `SSD ${r.storage_gb} GB`, r.screen_inch != null && `${r.screen_inch}"`].filter(Boolean).join(" · ") || "Sin filtros de specs"}
                       {r.excluded_terms.length > 0 && ` · excluye: ${r.excluded_terms.join(", ")}`}
                     </p>
                     <p className="mt-1 text-xs text-slate-500">
-                      {r.listing_count} listings · <span className="font-semibold text-emerald-700">{r.under_count} bajo el límite</span>
+                      {r.scanned_at ? `${r.listing_count} resultados` : "sin escanear"} · <span className="font-semibold text-emerald-700">{r.under_count} bajo el límite</span>
                     </p>
                   </div>
                   <span className={`rounded-full px-2 py-0.5 text-xs ${r.active ? "bg-emerald-100 text-emerald-800" : "bg-slate-200 text-slate-600"}`}>{r.active ? "activa" : "pausada"}</span>
                 </div>
                 <div className="mt-2 flex gap-3 text-xs">
                   <button className="text-indigo-700 hover:underline" onClick={() => setEditing(r)}>Editar</button>
-                  <button className="text-indigo-700 hover:underline" onClick={guard(() => api.updateRule(r.id, { ...r, active: !r.active }))}>
+                  <button className="text-indigo-700 hover:underline" onClick={guard(() => api.updateRule(r.id, { search_query: r.search_query, ram_gb: r.ram_gb, storage_gb: r.storage_gb, screen_inch: r.screen_inch, excluded_terms: r.excluded_terms, max_price_usd: r.max_price_usd, active: !r.active }))}>
                     {r.active ? "Pausar" : "Activar"}
                   </button>
                   <button
                     className="text-red-700 hover:underline"
                     onClick={guard(async () => {
-                      if (confirm(`¿Borrar la regla "${r.search_query}" y sus ${r.listing_count} listings?`)) await api.deleteRule(r.id);
+                      if (confirm(`¿Borrar la regla "${r.search_query}"?`)) await api.deleteRule(r.id);
                     })}
                   >
                     Borrar
@@ -139,7 +148,7 @@ export function App() {
 
         <main className="space-y-3">
           <div className="flex flex-wrap items-center gap-3 text-sm">
-            <h2 className="font-semibold">Listings ({listings.length})</h2>
+            <h2 className="font-semibold">Resultados ({listings.length})</h2>
             <select value={ruleFilter} onChange={(e) => setRuleFilter(e.target.value)} className="rounded-md border border-slate-300 bg-white px-2 py-1.5">
               <option value="">Todas las reglas</option>
               {rules.map((r) => (

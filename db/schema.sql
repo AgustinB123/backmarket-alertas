@@ -38,10 +38,18 @@ create index if not exists listings_rule_price_idx on listings (rule_id, price_u
 create index if not exists listings_last_seen_idx on listings (last_seen_at desc);
 create index if not exists listings_specs_idx on listings (ram_gb, storage_gb, chip);
 
+-- Registro de notificaciones = base del anti-spam. No depende de `listings` (que no se persiste):
+-- cada artículo se identifica por (rule_id, external_id = "{productId}:{grado}").
+-- El "último precio notificado" es el price_usd de la última fila con status = 'sent'.
+-- Bases creadas con una versión anterior de este archivo: aplicar db/migrations/001_alert_logs_antispam.sql.
 create table if not exists alert_logs (
   id               uuid primary key default gen_random_uuid(),
   rule_id          uuid not null references alert_rules(id) on delete cascade,
-  listing_id       uuid references listings(id) on delete set null,
+  external_id      text,
+  title            text,
+  url              text,
+  condition        text,
+  cosmetic_note    text,
   price_usd        numeric(10,2) not null,
   max_price_usd    numeric(10,2) not null,
   channel          text not null default 'telegram',
@@ -50,7 +58,7 @@ create table if not exists alert_logs (
   sent_at          timestamptz not null default now()
 );
 create index if not exists alert_logs_rule_sent_idx on alert_logs (rule_id, sent_at desc);
-create index if not exists alert_logs_listing_idx on alert_logs (listing_id);
+create index if not exists alert_logs_antispam_idx on alert_logs (rule_id, external_id, sent_at desc) where status = 'sent';
 
 create or replace function set_updated_at() returns trigger language plpgsql as $$
 begin new.updated_at = now(); return new; end $$;

@@ -1,4 +1,4 @@
-import type { AlertRule, ListingRow, RuleRow, ScanStatus } from "../src/types";
+import type { ListingRow, RuleInput, RuleRow, ScanStatus } from "../src/types";
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { ...init, headers: { "content-type": "application/json", ...init?.headers } });
@@ -7,7 +7,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export type RuleInput = Omit<AlertRule, "id">;
+export type { RuleInput };
 
 export const api = {
   rules: () => call<RuleRow[]>("/api/rules"),

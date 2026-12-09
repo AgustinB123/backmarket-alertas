@@ -52,15 +52,37 @@ export interface MatchResult {
 
 // ---- Fase 3: filas que viajan entre servidor y web ----
 
-export interface RuleRow extends AlertRule {
-  id: string;
-  created_at: string;
-  listing_count: number;
-  under_count: number; // listings con precio <= max_price_usd
+/** Filtros de specs opcionales de una regla (null = no se exige). */
+export interface RuleSpecs {
+  ram_gb: number | null;
+  storage_gb: number | null;
+  screen_inch: number | null;
 }
 
-export interface ListingRow {
+/** Cuerpo de alta/edición de una regla (lo que envía la web). */
+export interface RuleInput extends RuleSpecs {
+  search_query: string;
+  excluded_terms: string[];
+  max_price_usd: number;
+  active: boolean;
+}
+
+/** Regla tal como se guarda en Neon (única tabla que persiste datos de usuario). */
+export interface RuleRecord extends AlertRule, RuleSpecs {
   id: string;
+  created_at: string;
+}
+
+/** Regla + conteos calculados sobre los últimos resultados del escaneo (no se guardan en la base). */
+export interface RuleRow extends RuleRecord {
+  listing_count: number;
+  under_count: number; // resultados con precio <= max_price_usd
+  scanned_at: string | null; // último escaneo de su búsqueda
+}
+
+/** Un resultado del escaneo evaluado contra una regla. Efímero: vive en memoria del servidor. */
+export interface ListingRow {
+  id: string; // `${ruleId}:${productId}:${grado}`
   rule_id: string;
   search_query: string;
   max_price_usd: number;
@@ -73,9 +95,7 @@ export interface ListingRow {
   chip: string | null;
   screen_inch: number | null;
   cosmetic_note: string | null;
-  last_notified_price_usd: number | null;
-  first_seen_at: string;
-  last_seen_at: string;
+  scanned_at: string;
 }
 
 export interface ScanStatus {
@@ -84,5 +104,34 @@ export interface ScanStatus {
   finishedAt: string | null;
   steps: string[];
   error: string | null;
-  upserted: number;
+  /** Resultados leídos y evaluados en el último escaneo. */
+  matched: number;
+  /** Resultado del envío de alertas de Telegram tras el escaneo (null si no se llegó a ejecutar). */
+  alerts: AlertSummary | null;
+}
+
+export interface AlertSummary {
+  telegram: "enviadas" | "no-configurado" | "error";
+  candidates: number;
+  sent: number;
+  failed: number;
+  skippedAlreadyNotified: number;
+  deferred: number;
+  error: string | null;
+}
+
+// ---- Fase 4: alertas ----
+
+/** Entrada del registro anti-spam (`alert_logs`). */
+export interface AlertLogEntry {
+  rule_id: string;
+  external_id: string;
+  title: string;
+  url: string;
+  condition: string | null;
+  cosmetic_note: string | null;
+  price_usd: number;
+  max_price_usd: number;
+  status: "sent" | "failed";
+  error?: string | null;
 }

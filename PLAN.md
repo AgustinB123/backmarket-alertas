@@ -77,11 +77,11 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
 ### Fase 3: Interfaz Web en React + TypeScript + Vite + Tailwind CSS v4 🚧 _EN CURSO (MVP local funcionando)_
 
 - **Avance (2026-12-09):** app en `web/` (React 19 + Vite 8 + Tailwind v4) con API en servidor en `server/` (middleware de Vite bajo `/api`, `pg` contra Neon). Arranque local: `npm run dev` → http://127.0.0.1:5173.
-  - ✅ CRUD de reglas (crear, editar, pausar/activar, borrar) con validación en servidor.
+  - ✅ CRUD de reglas (crear, editar, pausar/activar, borrar) con validación en servidor. Solo `search_query` y `max_price_usd` son obligatorios; **RAM (GB), pantalla (pulgadas) y almacenamiento (GB) son campos numéricos opcionales** (vacío = no filtra). Se guardan en la regla, sin cambiar el esquema, como términos en `required_terms` (`16GB RAM`, `512GB SSD`, `14 inch`; `src/ruleSpecs.ts`) y la API los devuelve como `ram_gb`/`storage_gb`/`screen_inch`. Los resultados no se guardan, así que al editar una regla la tabla se recalcula al instante con el último escaneo.
   - ✅ Tabla de listings con precio, comparación contra `max_price_usd`, condición, specs normalizadas, `cosmetic_note` visible (badge ámbar; nunca se ocultan por defecto), enlace directo (`target="_blank" rel="noopener noreferrer"`, solo URLs de Back Market), filtro por regla y "solo bajo el límite".
-  - ✅ "Refrescar" y "Escanear ahora": ejecuta `scripts/poc-backmarket.ts` (Chrome real visible) por cada `search_query` activa, normaliza, evalúa reglas y hace upsert en `listings`. Verificado: 127 listings leídos → 72 guardados para la regla `MacBook Pro M1 Pro` + `16GB`.
+  - ✅ "Refrescar" y "Escanear ahora": ejecuta `scripts/poc-backmarket.ts` (Chrome real visible) por cada `search_query` activa, normaliza, evalúa reglas y devuelve los resultados a la interfaz (en memoria, sin escribir en Neon). Verificado: 127 listings leídos → 112 cumplen la regla `MacBook Pro M1 Pro` (RAM 16 GB), 22 bajo $700.
   - Seguridad: credenciales solo en el servidor (`DATABASE_URL` nunca llega al bundle; verificado con grep sobre `dist`); mutaciones exigen `application/json` y mismo origen.
-  - ⏳ Pendiente: despliegue en Vercel (la API de `server/` hay que convertirla a funciones serverless; **"Escanear ahora" necesita Chrome visible y por ahora solo funciona en local**, ver riesgo de Fase 5), autenticación del dashboard si se expone públicamente, y marcar listings no vistos en el último escaneo.
+  - ⏳ Pendiente: despliegue en Vercel (la API de `server/` hay que convertirla a funciones serverless; **"Escanear ahora" necesita Chrome visible y por ahora solo funciona en local**, ver riesgo de Fase 5), autenticación del dashboard si se expone públicamente, y, para el cron de la Fase 5, que el worker evalúe los resultados sin depender de la interfaz.
 
 - **Objetivo:** Contar con una web clara para administrar modelos, ver precios actuales y abrir artículos al instante.
 - **Tareas:**
@@ -94,7 +94,18 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
   3. Agregar botón de **"Escanear ahora"** para pruebas manuales desde la interfaz.
   4. Configurar variables de entorno en local (`.env.local`) y en **Vercel**.
 
-### Fase 4: Integración con Bot de Telegram
+### Fase 4: Integración con Bot de Telegram ✅ _COMPLETADA y validada en local_
+
+- **Hecho (2026-12-09):**
+  - `src/telegram.ts`: envío por Bot API (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` desde `.env.local`) y formato HTML de alerta: título, precio vs. límite (y "antes: $X" si bajó), condición, **`cosmetic_note` siempre visible**, specs, regla y enlace directo. El token nunca se imprime ni viaja en errores.
+  - `src/alerts.ts`: anti-spam modular (`price_usd <= max_price_usd` y sin notificación previa o `price_usd < último notificado`), por regla y por artículo (`external_id = {productId}:{grado}`). Un envío fallido no consume el anti-spam; tope de 10 alertas por corrida (las restantes quedan para la siguiente).
+  - `src/alertStore.ts`: store sobre `alert_logs` (Neon) y store en memoria para pruebas.
+  - Esquema: `db/schema.sql` ya describe `alert_logs` sin `listing_id` (con `external_id`, `title`, `url`, `condition`, `cosmetic_note`). Para la base existente: **`db/migrations/001_alert_logs_antispam.sql` (lista, NO aplicada)**.
+  - Pruebas: `npm run verify:alerts` (lógica anti-spam), `npm run alerts:dry-run` (reglas de Neon + último escaneo, sin enviar ni escribir) y `npm run telegram:test [-- --send]` (vista previa, `getMe` y, con `--send`, un mensaje de verificación).
+- **Confirmado y aplicado (2026-12-09):** migración `001_alert_logs_antispam.sql` aplicada en Neon (`alert_logs` con `external_id`, `title`, `url`, `condition`, `cosmetic_note`; sin `listing_id`; índice `alert_logs_antispam_idx`); bot `@agus_backmarket_bot` verificado con un mensaje de prueba.
+- **Conectado al escaneo:** `server/scan.ts` → tras evaluar los resultados contra las reglas activas de Neon, `sendAlerts()` envía por Telegram las alertas que pasan el anti-spam (`alert_logs`), con tope de **10 por corrida** (las demás quedan pendientes: siguen siendo candidatas en la próxima) y 400 ms entre mensajes. Si Telegram no está configurado o falla, el escaneo no falla: el estado informa `no-configurado`/`error` y la web muestra el resumen ("📨 Telegram: N enviadas, M ya notificadas…"). Cada "Escanear ahora" puede enviar mensajes reales.
+- **Validación de punta a punta (2026-12-09, local):** escaneo real de `"MacBook Pro M1 Pro"` (regla: 16 GB RAM, 512 GB SSD, máx. $750) → 127 listings leídos, 40 cumplen la regla (12 bajo el límite) → **10 alertas enviadas** a `@agus_backmarket_bot` (0 fallidas, tope por corrida) y **2 pendientes**; 10 filas `sent` en `alert_logs` (incluye las variantes `with sticker marks` a $679). Re-evaluación sin cambios de precio: 10 omitidas por anti-spam y solo las 2 pendientes como candidatas; ningún artículo notificado dos veces.
+- **Limitación conocida:** las alertas solo se envían cuando alguien presiona "Escanear ahora" en la web local (Chrome visible). El disparo automático cada hora es la **Fase 5**.
 
 - **Objetivo:** Recibir alertas instantáneas con el link directo de compra cuando se cumpla la condición de precio.
 - **Tareas:**
@@ -106,7 +117,10 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
      - Link directo al producto en Back Market
   3. Probar el envío de mensajes desde un script de test antes de conectarlo al scheduler.
 
-### Fase 5: Automatización Cada 1 Hora y Despliegue
+### Fase 5: Automatización Cada 1 Hora y Despliegue 🎯 _PRÓXIMO FOCO_
+
+- **Punto de partida:** el flujo completo (escaneo → reglas de Neon → anti-spam en `alert_logs` → Telegram) ya funciona en local, pero depende de Chrome real visible con perfil persistente (`channel: "chrome"`, `headless: false`, `debug/chrome-profile`), que Cloudflare Turnstile deja pasar; el Chromium headless recibe 403. **La primera tarea es decidir dónde corre el chequeo horario**, antes que el workflow: GitHub Actions (sin pantalla, IPs de datacenter, sin perfil persistente) puede ser bloqueado; alternativas: `xvfb-run` + Chrome en el runner, `patchright`/stealth, runner self-hosted (Mac local o VPS con proxy residencial) o `launchd`/cron en la Mac local.
+- Extraer el escaneo + alertas a un **worker sin UI** (`scripts/run-monitor.ts`) reutilizando `server/scan.ts`/`src/alerts.ts`, para que el cron no dependa del servidor de Vite.
 
 - **Objetivo:** Dejar el monitoreo corriendo automáticamente cada 1 hora con la web publicada.
 - **Tareas:**
@@ -117,6 +131,14 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
   5. Verificar en logs de GitHub Actions y Supabase una corrida completa de punta a punta (búsqueda -> guardado -> alerta Telegram -> no duplicado en la siguiente hora sin baja de precio).
 
 ---
+
+## 3.0 Decisión de persistencia (2026-12-09): Neon guarda solo reglas
+
+Los listings y sus links **no se guardan de forma permanente** en Neon:
+- **Neon (`alert_rules`)** es la única persistencia de datos del usuario: reglas editables, activables/pausables y eliminables.
+- **Resultados del escaneo** (título, specs normalizadas, `cosmetic_note`, precio vs. límite, URL directa) viven en memoria del servidor y en `debug/last-scan.json` (ignorado por git, solo para sobrevivir a reinicios del servidor de desarrollo). Cada consulta a `/api/listings` los evalúa contra las reglas *actuales*: editar una regla se refleja sin re-escanear.
+- **Anti-spam (Fase 4):** si hace falta evitar alertas repetidas, se persistirá únicamente un registro mínimo de notificaciones (`alert_logs` o una clave de última alerta enviada por regla + `external_id` del artículo, `{productId}:{grado}`, con el último precio notificado). `alert_logs` hoy referencia `listing_id`; al llegar a la Fase 4 se propondrá el ajuste de esquema (p. ej. columna `external_id`/`last_notified_price_usd` en `alert_logs`) y **requerirá confirmación antes de aplicarse**.
+- La tabla `listings` de `db/schema.sql` queda **sin uso** (el código ya no la lee ni escribe). No se elimina de Neon sin confirmación explícita; las filas que hayan quedado de pruebas anteriores son inofensivas.
 
 ## 3.1 Regla transversal: variantes cosméticas especiales
 

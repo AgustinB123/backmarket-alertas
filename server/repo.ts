@@ -1,6 +1,7 @@
 import pg from "pg";
 import { getPool } from "../src/db.js";
-import type { AlertRule, ListingRow, RuleRow } from "../src/types.js";
+import { specsToTerms, termsToSpecs } from "../src/ruleSpecs.js";
+import type { AlertRule, RuleInput, RuleRecord, RuleSpecs } from "../src/types.js";
 import { HttpError } from "./http.js";
 
 const g = globalThis as unknown as { __bmPool?: pg.Pool };
@@ -12,53 +13,74 @@ export function assertUuid(id: string): string {
   return id;
 }
 
+/** Número opcional: vacío/null -> null; si viene, debe ser numérico y estar dentro de [min, max]. */
+function optionalNumber(v: unknown, name: string, min: number, max: number, integer: boolean): number | null {
+  if (v == null || (typeof v === "string" && v.trim() === "")) return null;
+  const n = typeof v === "number" ? v : Number(String(v).replace(",", "."));
+  if (!Number.isFinite(n)) throw new HttpError(400, `${name} debe ser un número válido`);
+  if (n < min || n > max) throw new HttpError(400, `${name} debe estar entre ${min} y ${max}`);
+  if (integer && !Number.isInteger(n)) throw new HttpError(400, `${name} debe ser un número entero`);
+  if (!integer && Math.abs(n * 10 - Math.round(n * 10)) > 1e-9) throw new HttpError(400, `${name} admite como máximo un decimal`);
+  return n;
+}
+
 /** Valida y normaliza el cuerpo de una regla (nunca confiar en el cliente). */
-export function parseRuleInput(body: unknown): Omit<AlertRule, "id"> {
+export function parseRuleInput(body: unknown): RuleInput {
   const b = (body ?? {}) as Record<string, unknown>;
   const search_query = typeof b.search_query === "string" ? b.search_query.trim().replace(/\s+/g, " ") : "";
   if (search_query.length < 2 || search_query.length > 120) throw new HttpError(400, "search_query debe tener entre 2 y 120 caracteres");
-  const terms = (v: unknown, name: string): string[] => {
-    if (v == null) return [];
-    if (!Array.isArray(v) || v.length > 30 || v.some((x) => typeof x !== "string" || x.length > 60)) throw new HttpError(400, `${name} inválido`);
-    return [...new Set((v as string[]).map((x) => x.trim()).filter(Boolean))];
-  };
+  const excluded = b.excluded_terms ?? [];
+  if (!Array.isArray(excluded) || excluded.length > 30 || excluded.some((x) => typeof x !== "string" || x.length > 60)) throw new HttpError(400, "excluded_terms inválido");
   const max_price_usd = Number(b.max_price_usd);
   if (!Number.isFinite(max_price_usd) || max_price_usd <= 0 || max_price_usd > 100_000) throw new HttpError(400, "max_price_usd debe ser un número entre 0 y 100000");
   return {
     search_query,
-    required_terms: terms(b.required_terms, "required_terms"),
-    excluded_terms: terms(b.excluded_terms, "excluded_terms"),
+    excluded_terms: [...new Set((excluded as string[]).map((x) => x.trim()).filter(Boolean))],
     max_price_usd: Math.round(max_price_usd * 100) / 100,
     active: b.active === undefined ? true : b.active === true,
+    ram_gb: optionalNumber(b.ram_gb, "Memoria RAM (GB)", 1, 512, true),
+    storage_gb: optionalNumber(b.storage_gb, "Almacenamiento (GB)", 16, 16384, true),
+    screen_inch: optionalNumber(b.screen_inch, "Pantalla (pulgadas)", 5, 30, false),
   };
 }
 
-const RULE_COLS = `r.id, r.search_query, r.required_terms, r.excluded_terms, r.max_price_usd::float8 as max_price_usd, r.active, r.created_at,
-  (select count(*)::int from listings l where l.rule_id = r.id) as listing_count,
-  (select count(*)::int from listings l where l.rule_id = r.id and l.price_usd <= r.max_price_usd) as under_count`;
+const toRule = (input: RuleInput): AlertRule => ({
+  search_query: input.search_query,
+  required_terms: specsToTerms(input),
+  excluded_terms: input.excluded_terms,
+  max_price_usd: input.max_price_usd,
+  active: input.active,
+});
 
-export async function listRules(): Promise<RuleRow[]> {
-  return (await pool().query(`select ${RULE_COLS} from alert_rules r order by r.created_at desc`)).rows;
+const RULE_COLS = "id, search_query, required_terms, excluded_terms, max_price_usd::float8 as max_price_usd, active, created_at";
+
+const withSpecs = (row: Omit<RuleRecord, keyof RuleSpecs>): RuleRecord => ({ ...row, ...termsToSpecs(row.required_terms) });
+
+export async function listRules(): Promise<RuleRecord[]> {
+  return (await pool().query(`select ${RULE_COLS} from alert_rules order by created_at desc`)).rows.map(withSpecs);
 }
 
-export async function createRule(input: Omit<AlertRule, "id">): Promise<RuleRow> {
+export async function getRule(id: string): Promise<RuleRecord> {
+  const { rows } = await pool().query(`select ${RULE_COLS} from alert_rules where id = $1`, [assertUuid(id)]);
+  if (!rows[0]) throw new HttpError(404, "Regla no encontrada");
+  return withSpecs(rows[0]);
+}
+
+export async function createRule(input: RuleInput): Promise<RuleRecord> {
+  const r = toRule(input);
   const { rows } = await pool().query(
     "insert into alert_rules (search_query, required_terms, excluded_terms, max_price_usd, active) values ($1,$2,$3,$4,$5) returning id",
-    [input.search_query, input.required_terms, input.excluded_terms, input.max_price_usd, input.active],
+    [r.search_query, r.required_terms, r.excluded_terms, r.max_price_usd, r.active],
   );
   return getRule(rows[0].id);
 }
 
-export async function getRule(id: string): Promise<RuleRow> {
-  const { rows } = await pool().query(`select ${RULE_COLS} from alert_rules r where r.id = $1`, [assertUuid(id)]);
-  if (!rows[0]) throw new HttpError(404, "Regla no encontrada");
-  return rows[0];
-}
-
-export async function updateRule(id: string, input: Omit<AlertRule, "id">): Promise<RuleRow> {
+/** Edita una regla. Los resultados del escaneo no se guardan, así que no hay nada más que sincronizar. */
+export async function updateRule(id: string, input: RuleInput): Promise<RuleRecord> {
+  const r = toRule(input);
   const { rowCount } = await pool().query(
     "update alert_rules set search_query=$2, required_terms=$3, excluded_terms=$4, max_price_usd=$5, active=$6 where id=$1",
-    [assertUuid(id), input.search_query, input.required_terms, input.excluded_terms, input.max_price_usd, input.active],
+    [assertUuid(id), r.search_query, r.required_terms, r.excluded_terms, r.max_price_usd, r.active],
   );
   if (!rowCount) throw new HttpError(404, "Regla no encontrada");
   return getRule(id);
@@ -67,25 +89,4 @@ export async function updateRule(id: string, input: Omit<AlertRule, "id">): Prom
 export async function deleteRule(id: string): Promise<void> {
   const { rowCount } = await pool().query("delete from alert_rules where id = $1", [assertUuid(id)]);
   if (!rowCount) throw new HttpError(404, "Regla no encontrada");
-}
-
-export async function listListings(opts: { ruleId?: string; onlyUnder?: boolean }): Promise<ListingRow[]> {
-  const where: string[] = [];
-  const params: unknown[] = [];
-  if (opts.ruleId) {
-    params.push(assertUuid(opts.ruleId));
-    where.push(`l.rule_id = $${params.length}`);
-  }
-  if (opts.onlyUnder) where.push("l.price_usd <= r.max_price_usd");
-  const { rows } = await pool().query(
-    `select l.id, l.rule_id, r.search_query, r.max_price_usd::float8 as max_price_usd, l.title, l.price_usd::float8 as price_usd,
-            l.condition, l.url, l.ram_gb, l.storage_gb, l.chip, l.screen_inch::float8 as screen_inch, l.cosmetic_note,
-            l.last_notified_price_usd::float8 as last_notified_price_usd, l.first_seen_at, l.last_seen_at
-       from listings l join alert_rules r on r.id = l.rule_id
-      ${where.length ? "where " + where.join(" and ") : ""}
-      order by l.price_usd asc, l.last_seen_at desc
-      limit 500`,
-    params,
-  );
-  return rows;
 }

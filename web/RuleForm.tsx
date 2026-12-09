@@ -3,13 +3,29 @@ import type { RuleRow } from "../src/types";
 import type { RuleInput } from "./api";
 
 const split = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
+/** Campo numérico opcional: vacío -> null (no se exige). */
+const num = (s: string): number | null => (s.trim() === "" ? null : Number(s.replace(",", ".")));
 const field = "w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500";
+
+function Optional({ label, hint, value, onChange, placeholder, step = "1", min }: { label: string; hint: string; value: string; onChange: (v: string) => void; placeholder: string; step?: string; min: string }) {
+  return (
+    <label className="block text-sm">
+      <span className="mb-1 flex items-baseline justify-between text-slate-600">
+        {label} <span className="text-xs text-slate-400">opcional</span>
+      </span>
+      <input className={field} type="number" inputMode="decimal" min={min} step={step} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} />
+      <span className="mt-0.5 block text-xs text-slate-500">{hint}</span>
+    </label>
+  );
+}
 
 export function RuleForm({ editing, onSave, onCancel }: { editing: RuleRow | null; onSave: (r: RuleInput) => Promise<void>; onCancel: () => void }) {
   const [query, setQuery] = useState(editing?.search_query ?? "MacBook Pro M1 Pro");
-  const [required, setRequired] = useState(editing?.required_terms.join(", ") ?? "");
+  const [ram, setRam] = useState(editing?.ram_gb != null ? String(editing.ram_gb) : "");
+  const [screen, setScreen] = useState(editing?.screen_inch != null ? String(editing.screen_inch) : "");
+  const [storage, setStorage] = useState(editing?.storage_gb != null ? String(editing.storage_gb) : "");
   const [excluded, setExcluded] = useState(editing?.excluded_terms.join(", ") ?? "");
-  const [max, setMax] = useState(String(editing?.max_price_usd ?? ""));
+  const [max, setMax] = useState(editing ? String(editing.max_price_usd) : "");
   const [active, setActive] = useState(editing?.active ?? true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -19,9 +35,11 @@ export function RuleForm({ editing, onSave, onCancel }: { editing: RuleRow | nul
     setBusy(true);
     setError(null);
     try {
-      await onSave({ search_query: query, required_terms: split(required), excluded_terms: split(excluded), max_price_usd: Number(max), active });
+      await onSave({ search_query: query, ram_gb: num(ram), screen_inch: num(screen), storage_gb: num(storage), excluded_terms: split(excluded), max_price_usd: Number(max), active });
       if (!editing) {
-        setRequired("");
+        setRam("");
+        setScreen("");
+        setStorage("");
         setExcluded("");
         setMax("");
       }
@@ -36,21 +54,29 @@ export function RuleForm({ editing, onSave, onCancel }: { editing: RuleRow | nul
     <form onSubmit={submit} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
       <h2 className="font-semibold">{editing ? "Editar regla" : "Nueva regla"}</h2>
       <label className="block text-sm">
-        <span className="mb-1 block text-slate-600">Búsqueda (search_query)</span>
+        <span className="mb-1 block text-slate-600">Búsqueda <span className="text-red-500">*</span></span>
         <input className={field} value={query} onChange={(e) => setQuery(e.target.value)} required minLength={2} maxLength={120} />
       </label>
       <label className="block text-sm">
-        <span className="mb-1 block text-slate-600">Términos requeridos (separados por coma)</span>
-        <input className={field} value={required} onChange={(e) => setRequired(e.target.value)} placeholder="16GB, 512GB, 14 inch" />
+        <span className="mb-1 block text-slate-600">Precio máximo (USD) <span className="text-red-500">*</span></span>
+        <input className={field} type="number" min="1" step="0.01" value={max} onChange={(e) => setMax(e.target.value)} required placeholder="600" />
       </label>
+
+      <fieldset className="space-y-3 rounded-lg bg-slate-50 p-3">
+        <legend className="px-1 text-xs font-medium uppercase tracking-wide text-slate-500">Filtros de specs (dejá vacío para no filtrar)</legend>
+        <div className="grid grid-cols-2 gap-3">
+          <Optional label="Memoria RAM (GB)" hint="ej. 16, 32" value={ram} onChange={setRam} placeholder="Cualquiera" min="1" />
+          <Optional label="Pantalla (pulgadas)" hint="ej. 14, 16" value={screen} onChange={setScreen} placeholder="Cualquiera" step="0.1" min="5" />
+        </div>
+        <Optional label="Almacenamiento (GB)" hint="ej. 512, 1024 (1 TB = 1024)" value={storage} onChange={setStorage} placeholder="Cualquiera" min="16" />
+      </fieldset>
+
       <label className="block text-sm">
-        <span className="mb-1 block text-slate-600">Términos excluidos</span>
+        <span className="mb-1 flex items-baseline justify-between text-slate-600">
+          Términos excluidos <span className="text-xs text-slate-400">opcional</span>
+        </span>
         <input className={field} value={excluded} onChange={(e) => setExcluded(e.target.value)} placeholder="Air, M2, M3" />
-        <span className="mt-1 block text-xs text-slate-500">Las variantes “Ugly” / “with sticker marks” se incluyen salvo que las excluyas acá.</span>
-      </label>
-      <label className="block text-sm">
-        <span className="mb-1 block text-slate-600">Precio máximo (USD)</span>
-        <input className={field} type="number" min="1" step="0.01" value={max} onChange={(e) => setMax(e.target.value)} required />
+        <span className="mt-1 block text-xs text-slate-500">Separados por coma. Las variantes “Ugly” / “with sticker marks” se incluyen salvo que las excluyas acá.</span>
       </label>
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Activa
