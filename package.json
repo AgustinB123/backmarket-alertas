@@ -17,7 +17,8 @@
     "dev": "vite",
     "build": "tsc -p . && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc -p ."
+    "typecheck": "tsc -p .",
+    "profile:warmup": "tsx scripts/warmup-profile.ts"
   },
   "dependencies": {
     "@neon/config": "^1.14.18",
