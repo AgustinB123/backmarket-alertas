@@ -2,6 +2,7 @@ name: Monitor (runner self-hosted en la Mac)
 
 # Fase 5 — el runner alojado por GitHub (IP de datacenter) recibe 403 / Turnstile en la búsqueda, así que el monitor corre
 # en un runner self-hosted en la Mac del usuario (IP residencial, Google Chrome real, sesión de macOS iniciada).
+# Si la pasada real falla (Chrome cerrado, Turnstile, Neon...) avisa por Telegram y el siguiente schedule la reintenta.
 # Se ejecuta cada hora (schedule) y a mano (Actions → Run workflow).
 # Envío real: manual → input `send_alerts` (false por defecto). Programado → solo si la variable del repo MONITOR_SEND_ALERTS vale
 # 'true' (Settings → Secrets and variables → Actions → Variables). Sin esa variable, las corridas programadas son SIMULACIÓN.
@@ -63,6 +64,7 @@ jobs:
       # El perfil de Chrome vive fuera del workspace (checkout borra los archivos ignorados en cada corrida) y es distinto
       # del perfil del uso manual de la app, para no pelear por el mismo directorio.
       - name: Pasada completa del worker (Chrome visible en la Mac)
+        id: monitor
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
@@ -75,6 +77,14 @@ jobs:
           export CHROME_PROFILE_DIR="$HOME/.backmarket-alertas/chrome-profile"
           mkdir -p "$CHROME_PROFILE_DIR"
           caffeinate -dimu npm run monitor
+
+      # Si falló un paso ANTERIOR al monitor (el monitor ya avisa por sí mismo cuando falla él). Solo en modo real.
+      - name: Avisar por Telegram (fallo previo al monitor)
+        if: failure() && steps.monitor.outcome != 'failure' && env.SEND_ALERTS == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: npm run monitor:notify-failure
 
       # Evidencia (poc-results.json, blocked.png/html, network-json.json).
       - name: Subir debug/ como artefacto

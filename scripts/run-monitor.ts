@@ -1,5 +1,5 @@
 import { checkDatabaseUrl, maskDbHost } from "../src/db.js";
-import { missingTelegramVars } from "../src/telegram.js";
+import { missingTelegramVars, notifyMonitorFailure } from "../src/telegram.js";
 import { pool } from "../server/repo.js";
 import { runScanPass } from "../server/scan.js";
 
@@ -30,7 +30,23 @@ if (!dryRun && missingTelegramVars().length) {
 
 console.log(`Inicio de pasada ${dryRun ? "(SIMULACIÓN: no se envía a Telegram)" : "(REAL: puede enviar alertas a Telegram)"}`);
 const t0 = Date.now();
-const s = await runScanPass({ dryRun });
+// En modo real, si la pasada falla (Chrome cerrado/crasheado, Turnstile, Neon...) se avisa por Telegram; el siguiente `schedule`
+// horario vuelve a intentarlo solo. En simulación nunca se envía nada.
+const reportFailure = async (reason: string) => {
+  if (dryRun) return;
+  const ok = await notifyMonitorFailure(maskDbHost(reason));
+  console.error(ok ? "Aviso de fallo enviado por Telegram." : "No se pudo enviar el aviso de fallo por Telegram.");
+};
+let s: Awaited<ReturnType<typeof runScanPass>>;
+try {
+  s = await runScanPass({ dryRun });
+} catch (e) {
+  const msg = (e as Error).message;
+  console.error(`\nLA PASADA FALLÓ (excepción): ${maskDbHost(msg)}`);
+  await reportFailure(msg);
+  await pool().end().catch(() => {});
+  process.exit(1);
+}
 for (const step of s.steps) console.log(" ·", maskDbHost(step));
 console.log(`Resultados que cumplen alguna regla: ${s.matched}`);
 if (s.alerts) console.log(`Alertas: ${JSON.stringify({ ...s.alerts, error: s.alerts.error ? "(ver arriba)" : null })}`);
@@ -39,6 +55,7 @@ console.log(`Duración: ${Math.round((Date.now() - t0) / 1000)} s`);
 await pool().end();
 if (s.error) {
   console.error(`\nLA PASADA FALLÓ: ${maskDbHost(s.error)}`);
+  await reportFailure(s.error);
   process.exitCode = 1;
 } else if (s.alerts?.telegram === "error") {
   console.error(`\nLas alertas fallaron: ${maskDbHost(s.alerts.error ?? "")}`);

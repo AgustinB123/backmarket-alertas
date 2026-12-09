@@ -117,7 +117,7 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
      - Link directo al producto en Back Market
   3. Probar el envío de mensajes desde un script de test antes de conectarlo al scheduler.
 
-### Fase 5: Automatización Cada 1 Hora y Despliegue 🎯 _PRÓXIMO FOCO_
+### Fase 5: Automatización Cada 1 Hora y Despliegue ✅ _COMPLETADA (runner self-hosted en la Mac)_
 
 - **Punto de partida:** el flujo completo (escaneo → reglas de Neon → anti-spam en `alert_logs` → Telegram) ya funciona en local, pero depende de Chrome real visible con perfil persistente (`channel: "chrome"`, `headless: false`, `debug/chrome-profile`), que Cloudflare Turnstile deja pasar; el Chromium headless recibe 403. **La primera tarea es decidir dónde corre el chequeo horario**, antes que el workflow: GitHub Actions (sin pantalla, IPs de datacenter, sin perfil persistente) puede ser bloqueado; alternativas: `xvfb-run` + Chrome en el runner, `patchright`/stealth, runner self-hosted (Mac local o VPS con proxy residencial) o `launchd`/cron en la Mac local.
 - **Worker sin UI (hecho):** `npm run monitor [-- --dry-run]` (`scripts/run-monitor.ts`) ejecuta una pasada completa con `runScanPass()` de `server/scan.ts` (la misma lógica de "Escanear ahora"): escaneo → reglas activas de Neon → anti-spam (`alert_logs`) → Telegram. Sale con código 1 si Back Market bloquea o falla Telegram. En `--dry-run` calcula las candidatas sin enviar ni registrar nada. Probado en local en simulación: 127 listings, 40 cumplen la regla, 2 candidatas, 10 ya notificadas, 18 s.
@@ -133,7 +133,8 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
   - **Seguridad:** un runner self-hosted ejecuta el código del repo en la Mac. El repo es público: no usar triggers `pull_request`/`pull_request_target` en workflows que corran ahí, exigir aprobación para colaboradores externos (Settings → Actions → General) o pasar el repo a privado.
 
 - **Objetivo:** Dejar el monitoreo corriendo automáticamente cada 1 hora con la web publicada.
-- **Tareas:**
+- **Estado final (2026-12-09):** el monitor corre cada hora (`schedule: "7 * * * *"`) en un runner self-hosted de la Mac, con envío real programado solo si existe la variable de repo `MONITOR_SEND_ALERTS=true`. **Aviso de fallos:** si la pasada real no puede completarse (Chrome cerrado, bloqueo de Turnstile, Neon caído, excepción) `scripts/run-monitor.ts` envía un mensaje ⚠️ por Telegram (`notifyMonitorFailure` en `src/telegram.ts`, con enlace a la corrida) y sale con código 1; un paso del workflow (`npm run monitor:notify-failure`) cubre los fallos previos al monitor (npm ci, Chrome ausente, secretos). El reintento es el siguiente `schedule` horario (no hay reintento inmediato). En simulación nunca se envía nada. Si el fallo persiste, llega un aviso por hora. Cómo ejecutar, cambiar reglas y variables: ver `README.md`. Las reglas se cambian solo desde la web (`npm run dev`), no desde el workflow.
+- **Tareas (histórico; las 1, 2 y 4 se resolvieron como se describe arriba, el despliegue en Vercel quedó fuera de alcance por ahora):**
   1. Configurar **GitHub Actions** (`.github/workflows/monitor.yml`) con schedule cada 1 hora (`0 * * * *`) y disparador manual (`workflow_dispatch`).
   2. Cargar secretos en GitHub Actions (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, y variables de scraping si aplican).
   3. Desplegar el frontend en **Vercel** conectado a `AgustinB123/backmarket-alertas`.
@@ -158,10 +159,12 @@ Back Market publica variantes con nota cosmética en el título, p. ej. `"Ugly M
 - El normalizador (`ram_gb`, `storage_gb`, `chip`, `screen_inch`) debe tolerar prefijos y notas cosméticas, y extraer `cosmetic_note` (`"ugly"`, `"with sticker marks"`; ambas si aplica) para mostrarlo claro en la alerta de Telegram (Fase 4) y en la tabla (Fase 3). Se persiste en `listings.cosmetic_note`.
 - Los slugs de estas variantes tienen otro formato (p. ej. `macbook-pro-14-space-gray-2021-512-ssd-m1-pro-...-16-standard-display`); el parseo de specs usa título + slug.
 
-## 4. Variables de Entorno Previstas
+## 4. Variables de Entorno
+
+Vigentes: `DATABASE_URL`, `DATABASE_URL_UNPOOLED` (Neon), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; opcionales `CHALLENGE_WAIT_MS`, `CHROME_PROFILE_DIR`, `MONITOR_DRY_RUN`, `MONITOR_VERBOSE`; variable de repo `MONITOR_SEND_ALERTS`. Dónde se cambia cada una: `README.md`. El bloque siguiente es el plan original (Supabase, ya no se usa):
 
 ```env
-# Supabase
+# Supabase (obsoleto: la base real es Neon)
 VITE_SUPABASE_URL=
 VITE_SUPABASE_ANON_KEY=
 SUPABASE_SERVICE_ROLE_KEY=

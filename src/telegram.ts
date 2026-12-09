@@ -78,3 +78,23 @@ export const getMe = (cfg: TelegramConfig) => call<{ username: string; first_nam
 
 export const sendTelegramMessage = (cfg: TelegramConfig, html: string) =>
   call<{ message_id: number }>(cfg, "sendMessage", { chat_id: cfg.chatId, text: html.slice(0, MAX_LEN), parse_mode: "HTML", link_preview_options: { is_disabled: true } });
+
+/**
+ * Aviso de que el monitor no pudo correr (Chrome se cerró, Turnstile, Neon caído...). Nunca lanza: si Telegram falla solo lo informa.
+ * `detail` se recorta y se escapa; el llamador debe haber enmascarado ya cualquier host de base de datos.
+ */
+export async function notifyMonitorFailure(detail: string, retryNote = "Se reintentará automáticamente en la próxima hora."): Promise<boolean> {
+  const cfg = telegramConfig();
+  if (!cfg) return false;
+  const run = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+    ? `\n<a href="${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}">Ver corrida en GitHub Actions</a>`
+    : "";
+  const text = `⚠️ <b>BackMarket Alertas: la pasada no pudo completarse</b>\n<i>${esc(detail.replace(/\s+/g, " ").slice(0, 400))}</i>\n${retryNote}${run}`;
+  try {
+    await sendTelegramMessage(cfg, text);
+    return true;
+  } catch (e) {
+    console.error(`No se pudo avisar el fallo por Telegram: ${(e as Error).message.split("\n")[0]}`);
+    return false;
+  }
+}
