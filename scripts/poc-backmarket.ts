@@ -226,8 +226,11 @@ async function main() {
     page.url().includes("/testchallengepage") && "Cloudflare challenge",
   ].filter(Boolean) as string[];
   if (blockedSignals.length || listings.length === 0) {
-    await page.screenshot({ path: `${DEBUG_DIR}/blocked.png` });
+    // El HTML se guarda primero; la captura es solo evidencia y no debe tumbar la pasada (p. ej. "waiting for fonts to load").
     await writeFile(`${DEBUG_DIR}/blocked.html`, html);
+    await page
+      .screenshot({ path: `${DEBUG_DIR}/blocked.png`, timeout: 8000 })
+      .catch((e) => console.error(`[debug] no se pudo guardar blocked.png: ${(e as Error).message.split("\n")[0]}`));
     console.error(`[bloqueo?] señales=${blockedSignals.join(",") || "ninguna"} listings=${listings.length} HTTP=${mainStatus}`);
   }
 
