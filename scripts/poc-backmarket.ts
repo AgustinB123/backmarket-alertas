@@ -152,6 +152,26 @@ async function main() {
     if (matchesQuery(p.slugV2)) seeds.set(p.uuid, { slug: p.slugV2, title: h.title });
   }
 
+  // Si la búsqueda llegó renderizada en el servidor (Nuxt SSR) no hay consulta a Algolia: los resultados vienen en el HTML.
+  // Cada tarjeta enlaza a /p/{slug}/{uuid}; ese uuid es un producto válido para /pickers, así que se usa como semilla.
+  let seedsFrom = "algolia";
+  if (seeds.size === 0 && mainStatus === 200) {
+    const links: string[] = await page
+      .evaluate(() => [...document.querySelectorAll<HTMLAnchorElement>('a[href*="/p/"]')].map((a) => a.getAttribute("href") ?? ""))
+      .catch(() => []);
+    for (const href of links) {
+      const m = href.match(/\/p\/([^/?]+)\/([0-9a-f-]{36})/);
+      if (m && matchesQuery(m[1]) && !seeds.has(m[2])) seeds.set(m[2], { slug: m[1], title: titleFromSlug(m[1]) });
+    }
+    seedsFrom = "html-ssr";
+  }
+
+  // Diagnóstico siempre visible en el log del worker: distingue "sin consulta a Algolia" de "consulta sin resultados".
+  console.error(
+    `[diag] url=${page.url()} título="${(await page.title().catch(() => "")).slice(0, 60)}" json_capturados=${netLog.length} algolia_hits=${algoliaHits.length} semillas=${seeds.size} (${seedsFrom}) ` +
+      `algolia_respuestas=${netLog.filter((n) => n.url.includes("search.backmarket.com")).length}`,
+  );
+
   // 2) BFS por /pickers: por producto, todas las condiciones con precio; y variantes vecinas (RAM, SSD, chip, color, pantalla).
   const queue = [...seeds.keys()];
   const seen = new Set<string>();
