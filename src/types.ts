@@ -111,7 +111,7 @@ export interface ScanStatus {
 }
 
 export interface AlertSummary {
-  telegram: "enviadas" | "no-configurado" | "error";
+  telegram: "enviadas" | "no-configurado" | "error" | "simulado";
   candidates: number;
   sent: number;
   failed: number;

@@ -11,6 +11,7 @@
     "db:migrate": "tsx scripts/apply-migration.ts",
     "telegram:test": "tsx scripts/telegram-test.ts",
     "alerts:dry-run": "tsx scripts/alerts-dry-run.ts",
+    "monitor": "tsx scripts/run-monitor.ts",
     "verify:alerts": "tsx scripts/verify-alerts.ts",
     "dev": "vite",
     "build": "tsc -p . && vite build",

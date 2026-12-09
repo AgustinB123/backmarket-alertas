@@ -1,0 +1,62 @@
+name: Test worker (Turnstile en GitHub Actions)
+
+# Prueba MANUAL del Camino B de la Fase 5: ¿Back Market deja pasar a Chrome real bajo Xvfb en un runner de GitHub?
+# Sin `schedule`: no corre solo. Disparar desde Actions → "Test worker" → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      send_alerts:
+        description: "Enviar alertas REALES a Telegram (por defecto solo simulación, no envía ni registra nada)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backmarket-monitor
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Instalar Google Chrome y Xvfb
+        run: |
+          npx playwright install --with-deps chrome
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          google-chrome --version
+
+      - name: Pasada completa del worker (Chrome visible bajo Xvfb)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MONITOR_VERBOSE: "1"
+          MONITOR_DRY_RUN: ${{ inputs.send_alerts && '0' || '1' }}
+        run: xvfb-run -a --server-args="-screen 0 1366x900x24" npm run monitor
+
+      # Evidencia (poc-results.json, blocked.png/html, network-json.json). Se excluye el perfil de Chrome (cookies/sesión).
+      - name: Subir debug/ como artefacto
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-${{ github.run_id }}
+          path: |
+            debug/
+            !debug/chrome-profile/**
+          if-no-files-found: ignore
+          retention-days: 7
