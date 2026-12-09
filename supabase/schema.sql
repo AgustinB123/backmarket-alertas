@@ -52,7 +52,9 @@ create index if not exists alert_logs_listing_idx on alert_logs (listing_id);
 
 create or replace function set_updated_at() returns trigger language plpgsql as $$
 begin new.updated_at = now(); return new; end $$;
+drop trigger if exists alert_rules_updated on alert_rules;
 create trigger alert_rules_updated before update on alert_rules for each row execute function set_updated_at();
+drop trigger if exists listings_updated on listings;
 create trigger listings_updated before update on listings for each row execute function set_updated_at();
 
 -- RLS: sin acceso anónimo. El worker usa SUPABASE_SERVICE_ROLE_KEY (omite RLS).
@@ -61,6 +63,9 @@ alter table alert_rules enable row level security;
 alter table listings    enable row level security;
 alter table alert_logs  enable row level security;
 
+drop policy if exists "rules: authenticated full access" on alert_rules;
+drop policy if exists "listings: authenticated read" on listings;
+drop policy if exists "alert_logs: authenticated read" on alert_logs;
 create policy "rules: authenticated full access" on alert_rules for all to authenticated using (true) with check (true);
 create policy "listings: authenticated read"     on listings    for select to authenticated using (true);
 create policy "alert_logs: authenticated read"   on alert_logs  for select to authenticated using (true);

@@ -7,7 +7,7 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
 ## 1. Stack Tecnológico Recomendado
 
 - **Frontend & Dashboard:** React + TypeScript + Vite + Tailwind CSS v4 (desplegado en **Vercel**).
-- **Base de Datos & Persistencia:** **Supabase** (PostgreSQL + Row Level Security).
+- **Base de Datos & Persistencia:** **Neon** (PostgreSQL 18, acceso con `pg`; esquema en `db/schema.sql`, sin RLS: el acceso lo controla el backend/worker). _Reemplaza a Supabase; `supabase/schema.sql` queda solo como referencia. Para el dashboard de la Fase 3 se decidirá si se accede vía API propia o `@neondatabase/serverless` en Vercel._
 - **Extracción de Datos (Scraper):** **Playwright** (Node.js o Python en modo _headless_ con configuración _stealth_ e intercepción de respuestas JSON / DOM) para validar acceso real a `backmarket.com/en-us` evitando bloqueos anti-bot.
 - **Notificaciones:** **Bot de Telegram** (`TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID`) con enlace directo al artículo.
 - **Scheduler (Cada 1 Hora):** **GitHub Actions** (`cron: '0 * * * *'`) ejecutando el script de chequeo y actualización en Supabase, complementado o respaldado por **Vercel / `cron-job.org`** según corresponda.
@@ -63,11 +63,25 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
      - Los títulos de Algolia traen `16GB RAM`, pero los derivados del slug traen la RAM como número suelto (ej. `... 16 Standard Display`, `... 512 Ssd ...`). No se puede hacer matching de `16GB`/`32GB` sobre ese texto.
      - Usar los datos de `pickers` como fuente de verdad: el grupo `memory` (label `16 GB`/`32 GB`), `storage`, `processor_type_and_graphic_card` y `screen_size` indican las specs del `productId` seleccionado. Complementar con normalización de texto (regex sobre título/slug) como respaldo.
      - Validar con listings reales de `debug/poc-results.json` (p. ej. que `required_terms = ["16GB"]` y `["32GB"]` clasifiquen bien los 136 listings).
-  5. **Revisar el recorrido de variantes** (`MAX_PRODUCTS = 40`):
-     - Medir cuántos productos se descubren antes del corte y si el tope deja variantes sin cubrir (p. ej. 32GB); ajustar el límite o priorizar variantes que coincidan con `required_terms`.
-     - Documentar el alcance: se captura el **mejor precio por producto/variante y condición**, no todas las ofertas de distintos vendedores.
+  5. **Recorrido de variantes (`MAX_PRODUCTS = 40`) — evaluado:**
+     - **Medición (2026-12-09, query `"MacBook Pro M1 Pro"`):** con el tope subido a 400, el BFS termina solo en **51 productos / 164 listings (~20 s, ~51 requests a `pickers`)**, frente a 40 productos / 136 listings con el tope actual. **El límite de 40 NO es suficiente**: cortó ~14 productos (~40 listings). En esa corrida no se perdió ninguna oferta relevante (el mínimo sigue en $679 y lo omitido más barato era un M2 de $726), pero el corte es arbitrario y podría ocultar una oferta de 32GB.
+     - **Cola actual:** FIFO, sin prioridad (semillas → variantes de cada grupo en el orden en que `pickers` las devuelve).
+     - **Estrategia recomendada para el worker (no implementada en la PoC):**
+       1. Tratar el tope solo como **seguro anti-bucle** (≈150 productos) y registrar `truncated: true` y la cola restante si se alcanza; no usarlo como filtro. El BFS ya está acotado por `matchesQuery` sobre el slug.
+       2. **Cola con prioridad:** primero las variantes que cumplen los `required_terms` de las reglas activas (p. ej. grupo `memory` = `32 GB`), después el resto ordenado por precio ascendente (el `price.amount` de cada ítem de picker es el del grado más barato, `Fair`).
+       3. **Poda por precio (solo para el worker de alertas):** una variante cuyo precio mínimo (`Fair`) ya supera el `max_price_usd` más alto de las reglas activas no puede disparar alerta y no hace falta expandirla. No aplicar esta poda al "Escanear ahora"/tabla completa de la Fase 3.
+       4. Pausa pequeña (200–500 ms) entre requests y reutilizar el `pickerGroups` de cada producto para no repetir llamadas; si hay muchas reglas, compartir un único recorrido por `search_query`.
+     - **Alcance de la captura:** se obtiene el **mejor precio por producto/variante y condición** (`Fair`/`Good`/`Excellent`/`Premium`), no todas las ofertas de distintos vendedores para el mismo producto.
+  6. **Integración `pickers` → normalizador (lista para el worker):** `extractPickerSpecs(respuestaPickers, productId)` (`src/pickers.ts`) toma el ítem `selected` de los grupos `memory`, `storage`, `processor_type_and_graphic_card` y `screen_size` y devuelve un `PickerSpecs`; `normalizeSpecs(listing, pickerSpecs)` lo usa como fuente de verdad y cae al regex campo por campo si falta o es ilegible. `sources` indica el origen de cada spec. La PoC todavía no guarda esos specs en `poc-results.json`; el worker deberá pasarlos.
 
-### Fase 3: Interfaz Web en React + TypeScript + Vite + Tailwind CSS v4
+### Fase 3: Interfaz Web en React + TypeScript + Vite + Tailwind CSS v4 🚧 _EN CURSO (MVP local funcionando)_
+
+- **Avance (2026-12-09):** app en `web/` (React 19 + Vite 8 + Tailwind v4) con API en servidor en `server/` (middleware de Vite bajo `/api`, `pg` contra Neon). Arranque local: `npm run dev` → http://127.0.0.1:5173.
+  - ✅ CRUD de reglas (crear, editar, pausar/activar, borrar) con validación en servidor.
+  - ✅ Tabla de listings con precio, comparación contra `max_price_usd`, condición, specs normalizadas, `cosmetic_note` visible (badge ámbar; nunca se ocultan por defecto), enlace directo (`target="_blank" rel="noopener noreferrer"`, solo URLs de Back Market), filtro por regla y "solo bajo el límite".
+  - ✅ "Refrescar" y "Escanear ahora": ejecuta `scripts/poc-backmarket.ts` (Chrome real visible) por cada `search_query` activa, normaliza, evalúa reglas y hace upsert en `listings`. Verificado: 127 listings leídos → 72 guardados para la regla `MacBook Pro M1 Pro` + `16GB`.
+  - Seguridad: credenciales solo en el servidor (`DATABASE_URL` nunca llega al bundle; verificado con grep sobre `dist`); mutaciones exigen `application/json` y mismo origen.
+  - ⏳ Pendiente: despliegue en Vercel (la API de `server/` hay que convertirla a funciones serverless; **"Escanear ahora" necesita Chrome visible y por ahora solo funciona en local**, ver riesgo de Fase 5), autenticación del dashboard si se expone públicamente, y marcar listings no vistos en el último escaneo.
 
 - **Objetivo:** Contar con una web clara para administrar modelos, ver precios actuales y abrir artículos al instante.
 - **Tareas:**

@@ -91,12 +91,18 @@ export function parseCosmeticNote(text: string): string | null {
  */
 export function normalizeSpecs(listing: Pick<RawListing, "title" | "url">, pickers?: PickerSpecs): NormalizedSpecs {
   const text = `${listing.title} ${slugFromUrl(listing.url) ?? ""}`;
-  const pick = <T>(fromPickers: T | null | undefined, fromRegex: T | null): [T | null, SpecSource] =>
-    fromPickers != null ? [fromPickers, "pickers"] : fromRegex != null ? [fromRegex, "regex"] : [null, null];
-
-  const [ram_gb, sRam] = pick(pickers?.memory ? parseStorageLabel(pickers.memory) : null, parseRam(text));
-  const [storage_gb, sSto] = pick(pickers?.storage ? parseStorageLabel(pickers.storage) : null, parseStorage(text));
-  const [chip, sChip] = pick(pickers?.processor ? parseChip(pickers.processor) : null, parseChip(text));
-  const [screen_inch, sScr] = pick(pickers?.screenSize ? parseScreen(pickers.screenSize.replace(/\s?"/, " inch")) : null, parseScreen(text));
+  const pick = <T>(fromPickers: T | null | undefined, fromRegex: () => T | null): [T | null, SpecSource] => {
+    if (fromPickers != null) return [fromPickers, "pickers"];
+    const r = fromRegex();
+    return r != null ? [r, "regex"] : [null, null];
+  };
+  // Un label de pickers vacío o ilegible (null) cae al regex; no se inventan valores.
+  const [ram_gb, sRam] = pick(pickers?.memory ? parseStorageLabel(pickers.memory) : null, () => parseRam(text));
+  const [storage_gb, sSto] = pick(pickers?.storage ? parseStorageLabel(pickers.storage) : null, () => parseStorage(text));
+  const [chip, sChip] = pick(pickers?.processor ? parseChip(pickers.processor) : null, () => parseChip(text));
+  const [screen_inch, sScr] = pick(
+    pickers?.screenSize ? parseScreen(pickers.screenSize.replace(/\s?"/, " inch")) : null,
+    () => parseScreen(text),
+  );
   return { ram_gb, storage_gb, chip, screen_inch, cosmetic_note: parseCosmeticNote(text), sources: { ram_gb: sRam, storage_gb: sSto, chip: sChip, screen_inch: sScr } };
 }

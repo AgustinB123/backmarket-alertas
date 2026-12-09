@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { evaluate } from "../src/matcher.js";
 import { normalizeSpecs } from "../src/normalizer.js";
+import { extractPickerSpecs, type PickersResponse } from "../src/pickers.js";
 import type { AlertRule, RawListing } from "../src/types.js";
 
 const data = JSON.parse(await readFile("debug/poc-results.json", "utf8")) as { listings: RawListing[] };
@@ -55,6 +56,19 @@ for (const price of [demo.l.priceUsd!, demo.l.priceUsd!, demo.l.priceUsd! - 20, 
   console.log(`   precio $${price}, última notificada ${last ?? "NULL"} -> notificar: ${r.shouldNotify}`);
   if (r.shouldNotify) last = price;
 }
+
+// Payload real de /pickers (si existe la exploración local) -> extractPickerSpecs -> normalizeSpecs.
+try {
+  const net = JSON.parse(await readFile("debug/explore-net.json", "utf8")) as { url: string; body: PickersResponse }[];
+  const hit = net.find((r) => r.url.includes("/pickers?"));
+  if (hit) {
+    const id = hit.url.match(/products\/([0-9a-f-]{36})\//)![1];
+    const ps = extractPickerSpecs(hit.body, id);
+    const l: RawListing = { title: "Macbook Pro 2021 14 Inch M1 Pro 8 Core And 14 Core Gpu 16 Ssd 512", priceUsd: 716, condition: "Fair", productId: id, url: `https://www.backmarket.com/en-us/p/x/${id}` };
+    console.log("\n== pickers reales ==", JSON.stringify(ps), "->", JSON.stringify(normalizeSpecs(l, ps)));
+    console.log("   pickers con campos nulos/vacíos -> regex:", JSON.stringify(normalizeSpecs(l, { memory: "", storage: null, processor: undefined }).sources));
+  }
+} catch { console.log("\n(sin debug/explore-net.json: se omite la prueba con payload real de pickers)"); }
 
 // Prioridad pickers sobre regex.
 const n = normalizeSpecs({ title: "Macbook Pro 14 Silver 2021 512 Ssd M1 Pro 8 Core 14 Core Gpu 16 Standard Display", url: "https://www.backmarket.com/en-us/p/x/1" }, { memory: "32 GB", storage: "1000 GB" });
