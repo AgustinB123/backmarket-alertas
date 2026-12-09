@@ -12,6 +12,7 @@ const requireTelegram = process.env.REQUIRE_TELEGRAM === "1";
 let failed = false;
 const line = (ok: boolean, msg: string) => console.log(`${ok ? "✔" : "✘"} ${msg}`);
 
+console.log(`Código: commit ${process.env.GITHUB_SHA?.slice(0, 7) ?? "local"} · intento ${process.env.GITHUB_RUN_ATTEMPT ?? "-"} · Node ${process.version}`);
 console.log(`Archivos de entorno leídos: ${loadedEnvFiles.join(", ") || "ninguno (se usan solo variables del entorno)"}`);
 
 for (const name of ["DATABASE_URL", "DATABASE_URL_UNPOOLED"] as DbVar[]) {

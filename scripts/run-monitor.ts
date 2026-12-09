@@ -13,6 +13,9 @@ import { runScanPass } from "../server/scan.js";
 const dryRun = process.argv.includes("--dry-run") || process.env.MONITOR_DRY_RUN === "1";
 process.env.MONITOR_VERBOSE ??= "1";
 
+// Sello: permite saber en el log de Actions qué commit corrió (un "Re-run" repite el commit original).
+console.log(`Código: commit ${process.env.GITHUB_SHA?.slice(0, 7) ?? "local"} · intento ${process.env.GITHUB_RUN_ATTEMPT ?? "-"} · Node ${process.version}`);
+
 // Preflight: validar la configuración ANTES de abrir Chrome. Nunca se imprimen valores.
 const db = checkDatabaseUrl("DATABASE_URL");
 if (!db.ok) {
