@@ -1,4 +1,5 @@
-import { checkDatabaseUrl, getPool, type DbVar } from "../src/db.js";
+import { lookup } from "node:dns/promises";
+import { checkDatabaseUrl, databaseHost, getPool, maskDbHost, type DbVar } from "../src/db.js";
 import { loadedEnvFiles, cleanEnvValue } from "../src/env.js";
 
 /**
@@ -38,13 +39,26 @@ for (const [name, re, hint] of tg) {
 }
 
 if (!failed) {
+  // DNS primero: distingue "el host no resuelve en este runner" de "la configuración está mal".
+  const host = databaseHost()!;
+  const region = host.match(/\.([a-z]{2}-[a-z]+-\d)\./)?.[1] ?? "?";
+  try {
+    const { address } = await lookup(host);
+    line(true, `DNS del host de Neon resuelve (${host.length} caracteres, región ${region}, ${address.includes(":") ? "IPv6" : "IPv4"})`);
+  } catch (e) {
+    line(false, `DNS: el host de Neon (${host.length} caracteres, región ${region}) no resuelve desde este equipo: ${(e as NodeJS.ErrnoException).code}`);
+    failed = true;
+  }
+}
+
+if (!failed) {
   const pool = getPool();
   try {
     const t0 = Date.now();
     await pool.query("select 1");
     line(true, `Conexión a Neon OK (${Date.now() - t0} ms)`);
   } catch (e) {
-    line(false, `No se pudo conectar a Neon: ${(e as Error).message}`);
+    line(false, `No se pudo conectar a Neon: ${maskDbHost((e as Error).message)}`);
     failed = true;
   } finally {
     await pool.end();

@@ -1,4 +1,4 @@
-import { checkDatabaseUrl } from "../src/db.js";
+import { checkDatabaseUrl, maskDbHost } from "../src/db.js";
 import { missingTelegramVars } from "../src/telegram.js";
 import { pool } from "../server/repo.js";
 import { runScanPass } from "../server/scan.js";
@@ -28,16 +28,16 @@ if (!dryRun && missingTelegramVars().length) {
 console.log(`Inicio de pasada ${dryRun ? "(SIMULACIÓN: no se envía a Telegram)" : "(REAL: puede enviar alertas a Telegram)"}`);
 const t0 = Date.now();
 const s = await runScanPass({ dryRun });
-for (const step of s.steps) console.log(" ·", step);
+for (const step of s.steps) console.log(" ·", maskDbHost(step));
 console.log(`Resultados que cumplen alguna regla: ${s.matched}`);
 if (s.alerts) console.log(`Alertas: ${JSON.stringify({ ...s.alerts, error: s.alerts.error ? "(ver arriba)" : null })}`);
 console.log(`Duración: ${Math.round((Date.now() - t0) / 1000)} s`);
 
 await pool().end();
 if (s.error) {
-  console.error(`\nLA PASADA FALLÓ: ${s.error}`);
+  console.error(`\nLA PASADA FALLÓ: ${maskDbHost(s.error)}`);
   process.exitCode = 1;
 } else if (s.alerts?.telegram === "error") {
-  console.error(`\nLas alertas fallaron: ${s.alerts.error}`);
+  console.error(`\nLas alertas fallaron: ${maskDbHost(s.alerts.error ?? "")}`);
   process.exitCode = 1;
 }

@@ -32,7 +32,7 @@ export function cleanEnvValue(raw: string | undefined, name: string): CleanedVal
   let v = (raw ?? "").trim();
   if (v !== (raw ?? "")) fixes.push("espacios/saltos de línea alrededor");
   const unquote = () => {
-    const m = v.match(/^(['"])(.*)\1$/s);
+    const m = v.match(/^(['"])(.*)\1$/s) ?? v.match(/^([“‘])(.*)[”’]$/s);
     if (m) {
       v = m[2].trim();
       if (!fixes.includes("comillas")) fixes.push("comillas");
