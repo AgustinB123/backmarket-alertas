@@ -3,9 +3,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { evaluate } from "../src/matcher.js";
 import { normalizeSpecs } from "../src/normalizer.js";
-import { planAlerts, runAlerts } from "../src/alerts.js";
+import { planDigests, runAlerts } from "../src/alerts.js";
 import { pgAlertStore } from "../src/alertStore.js";
-import { formatAlert, sendTelegramMessage, telegramConfig } from "../src/telegram.js";
+import { formatDigest, sendTelegramMessage, telegramConfig } from "../src/telegram.js";
 import type { AlertRule, AlertSummary, ListingRow, NormalizedSpecs, RawListing, RuleRecord, RuleRow, ScanStatus } from "../src/types.js";
 import { pool } from "./repo.js";
 
@@ -137,12 +137,11 @@ async function scan(opts: { dryRun?: boolean } = {}): Promise<void> {
   await sendAlerts(matched, opts.dryRun ?? false);
 }
 
-const MAX_ALERTS_PER_RUN = 10;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Tras evaluar los resultados contra las reglas activas, envía por Telegram las alertas que cumplen el anti-spam
- * (sin aviso previo o precio menor al último notificado, según `alert_logs`) con un tope por corrida.
+ * Tras evaluar los resultados contra las reglas activas, envía por Telegram UN resumen por regla con todo lo que cumple, solo si
+ * hay algo nuevo (sin aviso previo o precio menor al último notificado, según `alert_logs`); si todo sigue igual, no envía nada.
  * Un fallo de Telegram o del registro NO hace fallar el escaneo: se informa en el estado.
  */
 async function sendAlerts(listings: ListingRow[], dryRun = false): Promise<void> {
@@ -151,9 +150,13 @@ async function sendAlerts(listings: ListingRow[], dryRun = false): Promise<void>
   if (dryRun) {
     // Simulación: calcula qué se enviaría (lectura de alert_logs) sin enviar a Telegram ni escribir nada.
     try {
-      const plan = await planAlerts(listings, pgAlertStore(pool()));
-      s.alerts = { ...empty, telegram: "simulado", candidates: plan.candidates.length, skippedAlreadyNotified: plan.skippedAlreadyNotified, deferred: Math.max(plan.candidates.length - MAX_ALERTS_PER_RUN, 0) };
-      s.steps.push(`SIMULACIÓN (sin envío): ${plan.candidates.length} alertas candidatas, ${plan.skippedAlreadyNotified} ya notificadas (tope ${MAX_ALERTS_PER_RUN} por corrida).`);
+      const plan = await planDigests(listings, pgAlertStore(pool()));
+      const changed = plan.digests.reduce((n, d) => n + d.entries.filter((e) => e.changed).length, 0);
+      s.alerts = { ...empty, telegram: "simulado", candidates: changed, skippedAlreadyNotified: plan.unchanged };
+      s.steps.push(
+        `SIMULACIÓN (sin envío): ${plan.digests.length} resumen(es) por regla con novedades (${changed} artículos nuevos o con baja), ${plan.unchanged} ya notificados sin cambios.` +
+          plan.digests.map((d) => ` · "${d.searchQuery}": ${d.entries.length} resultados, ${formatDigest(d).length} mensaje(s)`).join(""),
+      );
     } catch (e) {
       s.alerts = { ...empty, telegram: "error", error: (e as Error).message };
       s.steps.push(`No se pudo simular las alertas: ${(e as Error).message}`);
@@ -170,16 +173,17 @@ async function sendAlerts(listings: ListingRow[], dryRun = false): Promise<void>
     const r = await runAlerts({
       listings,
       store: pgAlertStore(pool()),
-      maxPerRun: MAX_ALERTS_PER_RUN,
-      send: async (listing, previousPriceUsd) => {
-        await sendTelegramMessage(cfg, formatAlert({ listing, previousPriceUsd }));
-        await sleep(400); // Telegram limita ~1 mensaje/segundo por chat
+      send: async (digest) => {
+        for (const text of formatDigest(digest)) {
+          await sendTelegramMessage(cfg, text);
+          await sleep(400); // Telegram limita ~1 mensaje/segundo por chat
+        }
       },
     });
     const summary: AlertSummary = { telegram: "enviadas", ...r, error: r.errors[0] ?? null };
     s.alerts = summary;
     s.steps.push(
-      `Alertas: ${r.sent} enviadas, ${r.failed} fallidas, ${r.skippedAlreadyNotified} ya notificadas` + (r.deferred ? `, ${r.deferred} pendientes para la próxima corrida (tope ${MAX_ALERTS_PER_RUN}).` : "."),
+      `Alertas: ${r.digests} resumen(es) enviado(s) (${r.sent} artículos nuevos o con baja), ${r.failed} fallidos, ${r.skippedAlreadyNotified} sin cambios (no se reenvían).`,
     );
   } catch (e) {
     const error = (e as Error).message;

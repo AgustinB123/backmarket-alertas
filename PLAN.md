@@ -134,6 +134,7 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
 
 - **Objetivo:** Dejar el monitoreo corriendo automáticamente cada 1 hora con la web publicada.
 - **Estado final (2026-12-09):** el monitor corre cada hora (`schedule: "7 * * * *"`) en un runner self-hosted de la Mac, con envío real programado solo si existe la variable de repo `MONITOR_SEND_ALERTS=true`. **Aviso de fallos:** si la pasada real no puede completarse (Chrome cerrado, bloqueo de Turnstile, Neon caído, excepción) `scripts/run-monitor.ts` envía un mensaje ⚠️ por Telegram (`notifyMonitorFailure` en `src/telegram.ts`, con enlace a la corrida) y sale con código 1; un paso del workflow (`npm run monitor:notify-failure`) cubre los fallos previos al monitor (npm ci, Chrome ausente, secretos). El reintento es el siguiente `schedule` horario (no hay reintento inmediato). En simulación nunca se envía nada. Si el fallo persiste, llega un aviso por hora. Cómo ejecutar, cambiar reglas y variables: ver `README.md`. Las reglas se cambian solo desde la web (`npm run dev`), no desde el workflow.
+- **Resúmenes por regla (2026-12-09):** el envío cambió de un mensaje por listing (tope 10 por pasada) a **un resumen por regla** con todo lo que cumple, solo cuando hay novedades (listing nuevo o baja de precio vs. el último `sent` de `alert_logs`); sin novedades no se envía nada. `src/alerts.ts` (`planDigests`, `runAlerts`), `src/telegram.ts` (`formatDigest`, partición en mensajes de ≤ 4096 caracteres), `server/scan.ts`. Se eliminó el tope `MAX_ALERTS_PER_RUN`. Sin cambios de esquema: solo se registran en `alert_logs` los artículos nuevos o con baja; los ya notificados al mismo precio se muestran en el resumen sin registrarse de nuevo. Verificación: `npm run verify:alerts`. Nota: los artículos ya registrados en `alert_logs` por corridas anteriores cuentan como "ya notificados": el primer resumen tras este cambio llegará cuando aparezca algo nuevo o baje un precio (para forzar un resumen completo habría que vaciar `alert_logs`, previa confirmación del usuario).
 - **Tareas (histórico; las 1, 2 y 4 se resolvieron como se describe arriba, el despliegue en Vercel quedó fuera de alcance por ahora):**
   1. Configurar **GitHub Actions** (`.github/workflows/monitor.yml`) con schedule cada 1 hora (`0 * * * *`) y disparador manual (`workflow_dispatch`).
   2. Cargar secretos en GitHub Actions (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, y variables de scraping si aplican).
@@ -176,3 +177,7 @@ TELEGRAM_CHAT_ID=
 # Scraping / Opcionales
 BACKMARKET_BASE_URL=[https://www.backmarket.com/en-us](https://www.backmarket.com/en-us)
 ```
+
+## 5. Assets
+
+El logo del proyecto va en `public/logo.png` (PNG cuadrado, idealmente ≥ 256×256, fondo transparente). Lo muestran el encabezado de la web (`web/App.tsx`, se oculta solo si el archivo no existe), el favicon (`index.html`) y el README. `public/` se versiona; `debug/` no.

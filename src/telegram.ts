@@ -1,4 +1,5 @@
 import { cleanEnvValue } from "./env.js";
+import type { Digest } from "./alerts.js";
 import type { ListingRow } from "./types.js";
 
 /** Envío a Telegram (Bot API). Credenciales solo desde el entorno; el token nunca se imprime ni viaja en errores. */
@@ -53,6 +54,50 @@ export function formatAlert({ listing: l, previousPriceUsd }: AlertMessageInput)
     SAFE_URL.test(l.url) ? `🔗 <a href="${esc(l.url)}">Ver en Back Market</a>` : null,
   ];
   return lines.filter((x) => x !== null).join("\n").slice(0, MAX_LEN);
+}
+
+const specsOf = (l: Pick<ListingRow, "chip" | "ram_gb" | "storage_gb" | "screen_inch">) =>
+  [
+    l.chip,
+    l.ram_gb != null ? `${l.ram_gb} GB RAM` : null,
+    l.storage_gb != null ? (l.storage_gb >= 1024 ? `${l.storage_gb / 1024} TB` : `${l.storage_gb} GB`) + " SSD" : null,
+    l.screen_inch != null ? `${l.screen_inch}"` : null,
+  ].filter(Boolean) as string[];
+
+/**
+ * Resumen de UNA regla: todo lo que hoy cumple, con links. Si no entra en un mensaje (límite de Telegram) se parte en varios,
+ * cada uno con su encabezado. Marca 🆕 lo nuevo y 📉 las bajas de precio; las variantes cosméticas siempre se destacan.
+ */
+export function formatDigest(d: Digest): string[] {
+  const n = d.entries.length;
+  const newCount = d.entries.filter((e) => e.changed && e.previousPriceUsd == null).length;
+  const dropCount = d.entries.filter((e) => e.changed && e.previousPriceUsd != null).length;
+  const news = [newCount ? `${newCount} nueva${newCount > 1 ? "s" : ""}` : null, dropCount ? `${dropCount} con baja de precio` : null].filter(Boolean).join(" · ");
+  const blocks = d.entries.map((e, i) => {
+    const l = e.listing;
+    const tag = !e.changed ? "" : e.previousPriceUsd != null ? "📉 " : "🆕 ";
+    const title = SAFE_URL.test(l.url) ? `<a href="${esc(l.url)}">${esc(l.title)}</a>` : esc(l.title);
+    const meta = [l.condition ? esc(l.condition) : null, specsOf(l).length ? esc(specsOf(l).join(" · ")) : null].filter(Boolean).join(" · ");
+    return [
+      `${i + 1}. ${tag}${title}`,
+      `    💵 <b>${usd(l.price_usd)}</b>` + (e.previousPriceUsd != null ? ` (antes ${usd(e.previousPriceUsd)}, −${usd(e.previousPriceUsd - l.price_usd)})` : ""),
+      meta ? `    🏷 ${meta}` : null,
+      l.cosmetic_note ? `    ⚠️ <b>Variante cosmética: ${esc(l.cosmetic_note)}</b>` : null,
+    ].filter((x) => x !== null).join("\n");
+  });
+  const header = (part: number, parts: number) =>
+    `🔔 <b>Regla: ${esc(d.searchQuery)}</b> (hasta ${usd(d.maxPriceUsd)})${parts > 1 ? ` · parte ${part}/${parts}` : ""}\n` +
+    `${n} resultado${n > 1 ? "s" : ""} bajo tu límite${news ? ` — ${news}` : ""}\n`;
+  // Reparto en mensajes de <= MAX_LEN caracteres (reservando espacio para el encabezado).
+  const room = MAX_LEN - 200;
+  const chunks: string[][] = [[]];
+  let size = 0;
+  for (const b of blocks) {
+    if (size + b.length + 2 > room && chunks[chunks.length - 1].length) { chunks.push([]); size = 0; }
+    chunks[chunks.length - 1].push(b);
+    size += b.length + 2;
+  }
+  return chunks.map((c, i) => (header(i + 1, chunks.length) + "\n" + c.join("\n\n")).slice(0, MAX_LEN));
 }
 
 async function call<T>(cfg: TelegramConfig, method: string, body?: Record<string, unknown>): Promise<T> {

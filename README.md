@@ -1,11 +1,13 @@
 # BackMarket Alertas
 
+<p align="center"><img src="public/logo.png" alt="BackMarket Alertas" width="120" /></p>
+
 Monitorea precios en `https://www.backmarket.com/en-us` y avisa por Telegram cuando un listing cumple una regla (precio máximo + specs). Corre cada hora en un runner self-hosted de GitHub Actions en una Mac.
 
 ## Cómo funciona
 1. **Reglas** (búsqueda, precio máximo, RAM/SSD/pantalla, términos excluidos): se guardan en Neon (`alert_rules`) y se editan en la web local.
 2. **Worker** (`npm run monitor`): abre Chrome real (visible, perfil persistente), busca en Back Market, lee los listings (Algolia o HTML SSR + `/pickers`), los evalúa contra las reglas activas de Neon y envía por Telegram los que cumplen.
-3. **Anti-spam** (`alert_logs`): no repite un listing ya avisado salvo que su precio baje. Máximo 10 alertas por pasada; el resto sale en la siguiente.
+3. **Un resumen por regla** (Telegram): por cada regla con novedades llega UN mensaje con **todo lo que hoy cumple** (precio ≤ límite, del más barato al más caro, con links; 🆕 lo nuevo, 📉 las bajas de precio, ⚠️ variantes cosméticas). Si es largo se parte en varios mensajes numerados de la misma regla. **Anti-spam** (`alert_logs`): si a la hora siguiente todo sigue igual no se envía nada; si aparece un listing nuevo (o uno baja de precio) se reenvía el resumen completo de esa regla. Una suba de precio o un listing que desaparece no genera mensaje.
 4. **Fallos:** si la pasada no puede completarse (Chrome cerrado, Turnstile, Neon caído…) y el envío real está activo, llega un mensaje ⚠️ por Telegram. El siguiente `schedule` horario lo reintenta solo.
 
 ## Cambiar las reglas (precios, specs, búsquedas)
@@ -23,7 +25,6 @@ Crear/editar/pausar/borrar reglas ahí. Quedan en Neon y el worker horario las l
 | Envío real programado | Settings → Secrets and variables → Actions → **Variables** → `MONITOR_SEND_ALERTS` = `true` (sin ella o con otro valor, las corridas horarias son simulación) |
 | Frecuencia | `cron` en `.github/workflows/test-worker.yml` (hoy `7 * * * *`, cada hora) |
 | Espera del challenge de Cloudflare | `CHALLENGE_WAIT_MS` en el workflow (90000 ms) |
-| Tope de alertas por pasada | constante `MAX_ALERTS_PER_RUN` en `server/scan.ts` (10) |
 | Perfil de Chrome del runner | `CHROME_PROFILE_DIR` (workflow: `~/.backmarket-alertas/chrome-profile`) |
 
 ## Ejecutar en local
@@ -56,4 +57,5 @@ GitHub-hosted runners (IP de datacenter) no pasan Cloudflare Turnstile, por eso 
 
 ## Estructura
 - `src/` normalizador, matcher, anti-spam, Telegram, DB y entorno · `server/` API y lógica de escaneo · `web/` UI React + Vite + Tailwind v4
+- `public/` archivos estáticos de la web (`public/logo.png`: logo; Vite lo sirve en `/logo.png`, lo usan el encabezado y el favicon; nunca guardar el logo en `debug/`, que está ignorado por git)
 - `scripts/` PoC del scraper, worker (`run-monitor.ts`), utilidades · `db/` esquema y migraciones (Neon) · `PLAN.md` plan y decisiones · `CLAUDE.md` guía para Claude Code
