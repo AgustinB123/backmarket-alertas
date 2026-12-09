@@ -1,7 +1,12 @@
-name: Test worker (Turnstile en GitHub Actions)
+name: Test worker (runner self-hosted en la Mac)
 
-# Prueba MANUAL del Camino B de la Fase 5: ¿Back Market deja pasar a Chrome real bajo Xvfb en un runner de GitHub?
+# Fase 5 — el runner alojado por GitHub (IP de datacenter) recibe 403 / Turnstile en la búsqueda, así que el monitor corre
+# en un runner self-hosted en la Mac del usuario (IP residencial, Google Chrome real, sesión de macOS iniciada).
 # Sin `schedule`: no corre solo. Disparar desde Actions → "Test worker" → Run workflow.
+#
+# Requisitos en la Mac: sesión iniciada (Chrome se abre visible), sin suspensión, Google Chrome en /Applications y el runner
+# en ejecución (ver PLAN.md, Fase 5). SEGURIDAD: un runner self-hosted ejecuta código del repo en tu máquina; este workflow
+# solo se dispara a mano (workflow_dispatch). No agregar triggers `pull_request`/`pull_request_target` mientras el repo sea público.
 on:
   workflow_dispatch:
     inputs:
@@ -19,7 +24,7 @@ concurrency:
 
 jobs:
   worker:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -27,12 +32,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Instalar dependencias
         run: npm ci
 
-      # Falla en segundos (antes de instalar Chrome) si un secreto falta o está mal pegado. No imprime valores.
+      # Falla en segundos si un secreto falta o está mal pegado. No imprime valores.
       - name: Verificar secretos y conexión a Neon
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -42,14 +46,17 @@ jobs:
           REQUIRE_TELEGRAM: ${{ inputs.send_alerts && '1' || '0' }}
         run: npm run env:check
 
-      - name: Instalar Google Chrome y Xvfb
+      # macOS ya tiene Chrome instalado: no hay Xvfb ni instalación de dependencias de sistema.
+      - name: Verificar Google Chrome
         run: |
-          npx playwright install --with-deps chrome
-          sudo apt-get update
-          sudo apt-get install -y xvfb
-          google-chrome --version
+          CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          test -x "$CHROME" || { echo "Google Chrome no está instalado en /Applications"; exit 1; }
+          "$CHROME" --version
 
-      - name: Pasada completa del worker (Chrome visible bajo Xvfb)
+      # caffeinate evita que la Mac se suspenda (o apague la pantalla) mientras corre la pasada.
+      # El perfil de Chrome vive fuera del workspace (checkout borra los archivos ignorados en cada corrida) y es distinto
+      # del perfil del uso manual de la app, para no pelear por el mismo directorio.
+      - name: Pasada completa del worker (Chrome visible en la Mac)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
@@ -58,9 +65,12 @@ jobs:
           MONITOR_VERBOSE: "1"
           CHALLENGE_WAIT_MS: "45000"
           MONITOR_DRY_RUN: ${{ inputs.send_alerts && '0' || '1' }}
-        run: xvfb-run -a --server-args="-screen 0 1366x900x24" npm run monitor
+        run: |
+          export CHROME_PROFILE_DIR="$HOME/.backmarket-alertas/chrome-profile"
+          mkdir -p "$CHROME_PROFILE_DIR"
+          caffeinate -dimu npm run monitor
 
-      # Evidencia (poc-results.json, blocked.png/html, network-json.json). Se excluye el perfil de Chrome (cookies/sesión).
+      # Evidencia (poc-results.json, blocked.png/html, network-json.json).
       - name: Subir debug/ como artefacto
         if: always()
         uses: actions/upload-artifact@v4

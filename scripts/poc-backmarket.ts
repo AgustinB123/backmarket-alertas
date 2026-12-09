@@ -60,7 +60,8 @@ async function pickers(page: Page, productId: string, grade = 12) {
 
 async function main() {
   await mkdir(DEBUG_DIR, { recursive: true });
-  const context = await chromium.launchPersistentContext(`${DEBUG_DIR}/chrome-profile`, {
+  // CHROME_PROFILE_DIR permite que un runner (CI) conserve el perfil fuera del workspace; por defecto debug/chrome-profile.
+  const context = await chromium.launchPersistentContext(process.env.CHROME_PROFILE_DIR || `${DEBUG_DIR}/chrome-profile`, {
     channel: "chrome",
     headless: false,
     viewport: { width: 1366, height: 850 },
