@@ -1,5 +1,5 @@
 import { checkDatabaseUrl, maskDbHost } from "../src/db.js";
-import { missingTelegramVars, notifyMonitorFailure } from "../src/telegram.js";
+import { missingTelegramVars, notifyMonitorFailure, notifyMonitorHeartbeat } from "../src/telegram.js";
 import { pool } from "../server/repo.js";
 import { runScanPass } from "../server/scan.js";
 
@@ -59,5 +59,10 @@ if (s.error) {
   process.exitCode = 1;
 } else if (s.alerts?.telegram === "error") {
   console.error(`\nLas alertas fallaron: ${maskDbHost(s.alerts.error ?? "")}`);
+  await reportFailure(`Las alertas fallaron: ${s.alerts.error ?? ""}`);
   process.exitCode = 1;
+} else if (!dryRun && s.alerts?.telegram === "enviadas" && s.alerts.sent === 0 && s.alerts.failed === 0) {
+  // Pasada OK sin novedades: un "latido" por Telegram para saber que el monitor sigue vivo (MONITOR_HEARTBEAT=0 lo apaga).
+  const ok = await notifyMonitorHeartbeat({ matched: s.matched, unchanged: s.alerts.skippedAlreadyNotified, seconds: Math.round((Date.now() - t0) / 1000) });
+  console.log(ok ? "Latido enviado por Telegram (sin novedades)." : "Latido no enviado.");
 }

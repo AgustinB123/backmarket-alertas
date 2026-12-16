@@ -100,22 +100,41 @@ export function formatDigest(d: Digest): string[] {
   return chunks.map((c, i) => (header(i + 1, chunks.length) + "\n" + c.join("\n\n")).slice(0, MAX_LEN));
 }
 
-async function call<T>(cfg: TelegramConfig, method: string, body?: Record<string, unknown>): Promise<T> {
+class RetryableError extends Error {}
+const RETRY_DELAYS_MS = [3_000, 10_000, 30_000]; // cortes de red breves (p. ej. la Mac recién despertada) o 429/5xx
+
+async function callOnce<T>(cfg: TelegramConfig, method: string, body?: Record<string, unknown>): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API}/bot${cfg.token}/${method}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body ?? {}),
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(15_000),
     });
   } catch (e) {
-    // No se reenvía el mensaje original: podría incluir la URL con el token.
-    throw new Error(`No se pudo contactar a Telegram (${(e as Error).name})`);
+    // No se reenvía el mensaje original: podría incluir la URL con el token. El código de la causa (ENOTFOUND, ECONNRESET...) es seguro.
+    const cause = (e as { cause?: { code?: string } }).cause?.code;
+    throw new RetryableError(`No se pudo contactar a Telegram (${(e as Error).name}${cause ? `: ${cause}` : ""})`);
   }
-  const json = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: T; description?: string };
-  if (!res.ok || !json.ok) throw new Error(`Telegram respondió ${res.status}: ${json.description ?? "error desconocido"}`);
+  const json = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: T; description?: string; parameters?: { retry_after?: number } };
+  if (!res.ok || !json.ok) {
+    const msg = `Telegram respondió ${res.status}: ${json.description ?? "error desconocido"}`;
+    throw res.status === 429 || res.status >= 500 ? new RetryableError(msg) : new Error(msg);
+  }
   return json.result as T;
+}
+
+async function call<T>(cfg: TelegramConfig, method: string, body?: Record<string, unknown>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await callOnce<T>(cfg, method, body);
+    } catch (e) {
+      if (!(e instanceof RetryableError) || attempt >= RETRY_DELAYS_MS.length) throw e;
+      console.error(`${e.message}; reintento ${attempt + 1}/${RETRY_DELAYS_MS.length} en ${RETRY_DELAYS_MS[attempt] / 1000} s`);
+      await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+    }
+  }
 }
 
 /** Verifica el token sin enviar ningún mensaje. */
@@ -124,6 +143,33 @@ export const getMe = (cfg: TelegramConfig) => call<{ username: string; first_nam
 export const sendTelegramMessage = (cfg: TelegramConfig, html: string) =>
   call<{ message_id: number }>(cfg, "sendMessage", { chat_id: cfg.chatId, text: html.slice(0, MAX_LEN), parse_mode: "HTML", link_preview_options: { is_disabled: true } });
 
+const runLink = () =>
+  process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+    ? `\n<a href="${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}">Ver corrida en GitHub Actions</a>`
+    : "";
+
+/**
+ * "Latido": confirma que la pasada corrió bien aunque no haya novedades, para distinguir "funciona sin nada nuevo" de "está roto".
+ * Nunca lanza. Se desactiva con MONITOR_HEARTBEAT=0.
+ */
+export async function notifyMonitorHeartbeat(info: { matched: number; unchanged: number; seconds: number }): Promise<boolean> {
+  const cfg = telegramConfig();
+  if (!cfg || process.env.MONITOR_HEARTBEAT === "0") return false;
+  const hora = new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", timeZone: "America/Argentina/Buenos_Aires" });
+  const text =
+    `✅ <b>BackMarket Alertas: pasada OK (${hora})</b>\n` +
+    `Sin novedades: ${info.matched} resultado${info.matched === 1 ? "" : "s"} bajo tu límite` +
+    (info.matched ? `, todos ya avisados sin cambio de precio (${info.unchanged}).` : ".") +
+    `\nDuración: ${info.seconds} s${runLink()}`;
+  try {
+    await sendTelegramMessage(cfg, text);
+    return true;
+  } catch (e) {
+    console.error(`No se pudo enviar el latido por Telegram: ${(e as Error).message.split("\n")[0]}`);
+    return false;
+  }
+}
+
 /**
  * Aviso de que el monitor no pudo correr (Chrome se cerró, Turnstile, Neon caído...). Nunca lanza: si Telegram falla solo lo informa.
  * `detail` se recorta y se escapa; el llamador debe haber enmascarado ya cualquier host de base de datos.
@@ -131,10 +177,7 @@ export const sendTelegramMessage = (cfg: TelegramConfig, html: string) =>
 export async function notifyMonitorFailure(detail: string, retryNote = "Se reintentará automáticamente en la próxima hora."): Promise<boolean> {
   const cfg = telegramConfig();
   if (!cfg) return false;
-  const run = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
-    ? `\n<a href="${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}">Ver corrida en GitHub Actions</a>`
-    : "";
-  const text = `⚠️ <b>BackMarket Alertas: la pasada no pudo completarse</b>\n<i>${esc(detail.replace(/\s+/g, " ").slice(0, 400))}</i>\n${retryNote}${run}`;
+  const text = `⚠️ <b>BackMarket Alertas: la pasada no pudo completarse</b>\n<i>${esc(detail.replace(/\s+/g, " ").slice(0, 400))}</i>\n${retryNote}${runLink()}`;
   try {
     await sendTelegramMessage(cfg, text);
     return true;
