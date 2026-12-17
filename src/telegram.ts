@@ -64,16 +64,22 @@ const specsOf = (l: Pick<ListingRow, "chip" | "ram_gb" | "storage_gb" | "screen_
     l.screen_inch != null ? `${l.screen_inch}"` : null,
   ].filter(Boolean) as string[];
 
+const horaAR = () =>
+  new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "America/Argentina/Buenos_Aires" });
+
 /**
- * Resumen de UNA regla: todo lo que hoy cumple, con links. Si no entra en un mensaje (límite de Telegram) se parte en varios,
- * cada uno con su encabezado. Marca 🆕 lo nuevo y 📉 las bajas de precio; las variantes cosméticas siempre se destacan.
+ * Resumen de UNA regla, enviado en cada pasada: arriba lo nuevo (🆕) y las bajas de precio (📉), abajo lo que sigue vigente
+ * (ya avisado, mismo precio). Si no hay novedades lo dice, así cada mensaje confirma además que el monitor funciona.
+ * Si no entra en un mensaje (límite de Telegram) se parte en varios, cada uno con su encabezado. Las variantes cosméticas
+ * siempre se destacan.
  */
 export function formatDigest(d: Digest): string[] {
   const n = d.entries.length;
-  const newCount = d.entries.filter((e) => e.changed && e.previousPriceUsd == null).length;
-  const dropCount = d.entries.filter((e) => e.changed && e.previousPriceUsd != null).length;
-  const news = [newCount ? `${newCount} nueva${newCount > 1 ? "s" : ""}` : null, dropCount ? `${dropCount} con baja de precio` : null].filter(Boolean).join(" · ");
-  const blocks = d.entries.map((e, i) => {
+  const fresh = d.entries.filter((e) => e.changed);
+  const still = d.entries.filter((e) => !e.changed);
+  const newCount = fresh.filter((e) => e.previousPriceUsd == null).length;
+  const dropCount = fresh.length - newCount;
+  const block = (e: Digest["entries"][number], i: number) => {
     const l = e.listing;
     const tag = !e.changed ? "" : e.previousPriceUsd != null ? "📉 " : "🆕 ";
     const title = SAFE_URL.test(l.url) ? `<a href="${esc(l.url)}">${esc(l.title)}</a>` : esc(l.title);
@@ -84,12 +90,25 @@ export function formatDigest(d: Digest): string[] {
       meta ? `    🏷 ${meta}` : null,
       l.cosmetic_note ? `    ⚠️ <b>Variante cosmética: ${esc(l.cosmetic_note)}</b>` : null,
     ].filter((x) => x !== null).join("\n");
-  });
+  };
+  const news = [newCount ? `${newCount} nueva${newCount > 1 ? "s" : ""}` : null, dropCount ? `${dropCount} bajó de precio` : null].filter(Boolean).join(" · ");
+  const status = fresh.length
+    ? `🔥 <b>¡Hay ofertas nuevas!</b> (${news})`
+    : n
+      ? `✅ <b>Sin novedades</b>: nada nuevo ni bajó de precio.`
+      : `✅ <b>Sin novedades</b>: por ahora no hay nada bajo tu límite.`;
+  // Bloques en orden: sección de novedades, luego la de vigentes (cada una con su título).
+  const blocks: string[] = [];
+  if (fresh.length) blocks.push("<b>Novedades:</b>", ...fresh.map(block));
+  if (still.length)
+    blocks.push(fresh.length ? `<b>También siguen vigentes (${still.length}):</b>` : `<b>Siguen vigentes (${still.length}):</b>`, ...still.map(block));
   const header = (part: number, parts: number) =>
     `🔔 <b>Regla: ${esc(d.searchQuery)}</b> (hasta ${usd(d.maxPriceUsd)})${parts > 1 ? ` · parte ${part}/${parts}` : ""}\n` +
-    `${n} resultado${n > 1 ? "s" : ""} bajo tu límite${news ? ` — ${news}` : ""}\n`;
+    `🕐 Revisado ${horaAR()} · ${n} resultado${n === 1 ? "" : "s"} bajo tu límite\n` +
+    `${status}\n`;
+  if (!blocks.length) return [header(1, 1)];
   // Reparto en mensajes de <= MAX_LEN caracteres (reservando espacio para el encabezado).
-  const room = MAX_LEN - 200;
+  const room = MAX_LEN - 300;
   const chunks: string[][] = [[]];
   let size = 0;
   for (const b of blocks) {
@@ -149,18 +168,13 @@ const runLink = () =>
     : "";
 
 /**
- * "Latido": confirma que la pasada corrió bien aunque no haya novedades, para distinguir "funciona sin nada nuevo" de "está roto".
- * Nunca lanza. Se desactiva con MONITOR_HEARTBEAT=0.
+ * "Latido" para cuando la pasada corrió bien pero no hubo ningún resumen que mandar (p. ej. no hay reglas activas): confirma que
+ * el monitor funciona. Nunca lanza. Se desactiva con MONITOR_HEARTBEAT=0.
  */
-export async function notifyMonitorHeartbeat(info: { matched: number; unchanged: number; seconds: number }): Promise<boolean> {
+export async function notifyMonitorHeartbeat(detail: string, seconds: number): Promise<boolean> {
   const cfg = telegramConfig();
   if (!cfg || process.env.MONITOR_HEARTBEAT === "0") return false;
-  const hora = new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", timeZone: "America/Argentina/Buenos_Aires" });
-  const text =
-    `✅ <b>BackMarket Alertas: pasada OK (${hora})</b>\n` +
-    `Sin novedades: ${info.matched} resultado${info.matched === 1 ? "" : "s"} bajo tu límite` +
-    (info.matched ? `, todos ya avisados sin cambio de precio (${info.unchanged}).` : ".") +
-    `\nDuración: ${info.seconds} s${runLink()}`;
+  const text = `✅ <b>BackMarket Alertas: pasada OK (${horaAR()})</b>\n${esc(detail)}\nDuración: ${seconds} s${runLink()}`;
   try {
     await sendTelegramMessage(cfg, text);
     return true;

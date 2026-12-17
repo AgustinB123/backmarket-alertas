@@ -44,7 +44,21 @@ export function externalIdFromUrl(url: string): string | null {
  * Decide qué resúmenes merecen envío (sin enviar nada). Un resumen por regla, solo si hay algún artículo nuevo o con baja de
  * precio. Incluye variantes cosméticas.
  */
-export async function planDigests(listings: ListingRow[], store: Pick<AlertStore, "lastNotifiedPrice">): Promise<{ digests: Digest[]; unchanged: number }> {
+export interface PlanOptions {
+  /**
+   * true: un resumen por regla en CADA pasada, aunque no haya novedades (muestra lo que sigue vigente y confirma que el monitor
+   * funciona). false (por defecto): solo las reglas con algo nuevo o con baja de precio.
+   */
+  always?: boolean;
+  /** Reglas activas: con `always`, las que hoy no tienen nada bajo el límite también reciben su resumen (vacío). */
+  rules?: { id: string; search_query: string; max_price_usd: number }[];
+}
+
+export async function planDigests(
+  listings: ListingRow[],
+  store: Pick<AlertStore, "lastNotifiedPrice">,
+  opts: PlanOptions = {},
+): Promise<{ digests: Digest[]; unchanged: number }> {
   const byRule = new Map<string, DigestEntry[]>();
   const meta = new Map<string, { searchQuery: string; maxPriceUsd: number }>();
   const seen = new Set<string>();
@@ -61,9 +75,15 @@ export async function planDigests(listings: ListingRow[], store: Pick<AlertStore
     meta.set(listing.rule_id, { searchQuery: listing.search_query, maxPriceUsd: listing.max_price_usd });
     (byRule.get(listing.rule_id) ?? byRule.set(listing.rule_id, []).get(listing.rule_id)!).push({ listing, externalId, previousPriceUsd: changed ? previous : null, changed });
   }
+  if (opts.always)
+    for (const r of opts.rules ?? [])
+      if (!byRule.has(r.id)) {
+        byRule.set(r.id, []);
+        meta.set(r.id, { searchQuery: r.search_query, maxPriceUsd: r.max_price_usd });
+      }
   const digests: Digest[] = [];
   for (const [ruleId, entries] of byRule) {
-    if (!entries.some((e) => e.changed)) continue; // nada nuevo -> silencio
+    if (!opts.always && !entries.some((e) => e.changed)) continue; // nada nuevo -> silencio
     entries.sort((a, b) => a.listing.price_usd - b.listing.price_usd);
     digests.push({ ruleId, ...meta.get(ruleId)!, entries });
   }
@@ -85,11 +105,11 @@ export interface RunResult {
 }
 
 /**
- * Envía un resumen por regla con novedades. Solo registra 'sent' (de los artículos nuevos o con baja) si Telegram confirmó
+ * Envía un resumen por regla con novedades (o por cada regla, con `always`). Solo registra 'sent' (de los artículos nuevos o con baja) si Telegram confirmó
  * el envío, así un fallo no consume el anti-spam y se reintenta en la próxima pasada.
  */
-export async function runAlerts(opts: { listings: ListingRow[]; store: AlertStore; send: AlertSender }): Promise<RunResult> {
-  const { digests, unchanged } = await planDigests(opts.listings, opts.store);
+export async function runAlerts(opts: { listings: ListingRow[]; store: AlertStore; send: AlertSender } & PlanOptions): Promise<RunResult> {
+  const { digests, unchanged } = await planDigests(opts.listings, opts.store, opts);
   const result: RunResult = { candidates: 0, sent: 0, digests: 0, failed: 0, skippedAlreadyNotified: unchanged, deferred: 0, errors: [] };
   for (const d of digests) {
     const changed = d.entries.filter((e) => e.changed);

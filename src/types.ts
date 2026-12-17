@@ -117,6 +117,8 @@ export interface AlertSummary {
   failed: number;
   skippedAlreadyNotified: number;
   deferred: number;
+  /** Mensajes de resumen enviados (uno por regla). */
+  digests?: number;
   error: string | null;
 }
 

@@ -61,8 +61,9 @@ if (s.error) {
   console.error(`\nLas alertas fallaron: ${maskDbHost(s.alerts.error ?? "")}`);
   await reportFailure(`Las alertas fallaron: ${s.alerts.error ?? ""}`);
   process.exitCode = 1;
-} else if (!dryRun && s.alerts?.telegram === "enviadas" && s.alerts.sent === 0 && s.alerts.failed === 0) {
-  // Pasada OK sin novedades: un "latido" por Telegram para saber que el monitor sigue vivo (MONITOR_HEARTBEAT=0 lo apaga).
-  const ok = await notifyMonitorHeartbeat({ matched: s.matched, unchanged: s.alerts.skippedAlreadyNotified, seconds: Math.round((Date.now() - t0) / 1000) });
+} else if (!dryRun && !s.alerts?.digests && !s.alerts?.failed && s.alerts?.telegram !== "no-configurado") {
+  // Cada pasada ya manda un resumen por regla (con o sin novedades). Si no hubo ninguno (p. ej. sin reglas activas), un "latido"
+  // confirma igual que el monitor funciona (MONITOR_HEARTBEAT=0 lo apaga).
+  const ok = await notifyMonitorHeartbeat("No hay reglas activas: no hay nada que revisar.", Math.round((Date.now() - t0) / 1000));
   console.log(ok ? "Latido enviado por Telegram (sin novedades)." : "Latido no enviado.");
 }

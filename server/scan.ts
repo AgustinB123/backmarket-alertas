@@ -134,7 +134,7 @@ async function scan(opts: { dryRun?: boolean } = {}): Promise<void> {
   const matched = getListings(activeRules, {});
   s.matched = matched.length;
   s.steps.push(`${s.matched} resultados cumplen alguna regla activa.`);
-  await sendAlerts(matched, opts.dryRun ?? false);
+  await sendAlerts(matched, activeRules, opts.dryRun ?? false);
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -144,17 +144,19 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * hay algo nuevo (sin aviso previo o precio menor al último notificado, según `alert_logs`); si todo sigue igual, no envía nada.
  * Un fallo de Telegram o del registro NO hace fallar el escaneo: se informa en el estado.
  */
-async function sendAlerts(listings: ListingRow[], dryRun = false): Promise<void> {
+async function sendAlerts(listings: ListingRow[], rules: RuleRecord[], dryRun = false): Promise<void> {
+  // Un resumen por regla activa en CADA pasada: novedades arriba y lo que sigue vigente abajo (también confirma que funciona).
+  const planOpts = { always: true, rules };
   const s = state();
   const empty = { candidates: 0, sent: 0, failed: 0, skippedAlreadyNotified: 0, deferred: 0, error: null };
   if (dryRun) {
     // Simulación: calcula qué se enviaría (lectura de alert_logs) sin enviar a Telegram ni escribir nada.
     try {
-      const plan = await planDigests(listings, pgAlertStore(pool()));
+      const plan = await planDigests(listings, pgAlertStore(pool()), planOpts);
       const changed = plan.digests.reduce((n, d) => n + d.entries.filter((e) => e.changed).length, 0);
       s.alerts = { ...empty, telegram: "simulado", candidates: changed, skippedAlreadyNotified: plan.unchanged };
       s.steps.push(
-        `SIMULACIÓN (sin envío): ${plan.digests.length} resumen(es) por regla con novedades (${changed} artículos nuevos o con baja), ${plan.unchanged} ya notificados sin cambios.` +
+        `SIMULACIÓN (sin envío): ${plan.digests.length} resumen(es) por regla (${plan.digests.filter((d) => d.entries.some((e) => e.changed)).length} con novedades; ${changed} artículos nuevos o con baja), ${plan.unchanged} ya notificados sin cambios.` +
           plan.digests.map((d) => ` · "${d.searchQuery}": ${d.entries.length} resultados, ${formatDigest(d).length} mensaje(s)`).join(""),
       );
     } catch (e) {
@@ -171,6 +173,7 @@ async function sendAlerts(listings: ListingRow[], dryRun = false): Promise<void>
   }
   try {
     const r = await runAlerts({
+      ...planOpts,
       listings,
       store: pgAlertStore(pool()),
       send: async (digest) => {
@@ -180,10 +183,10 @@ async function sendAlerts(listings: ListingRow[], dryRun = false): Promise<void>
         }
       },
     });
-    const summary: AlertSummary = { telegram: "enviadas", ...r, error: r.errors[0] ?? null };
+    const summary: AlertSummary = { telegram: "enviadas", ...r, digests: r.digests, error: r.errors[0] ?? null };
     s.alerts = summary;
     s.steps.push(
-      `Alertas: ${r.digests} resumen(es) enviado(s) (${r.sent} artículos nuevos o con baja), ${r.failed} fallidos, ${r.skippedAlreadyNotified} sin cambios (no se reenvían).`,
+      `Alertas: ${r.digests} resumen(es) enviado(s) (${r.sent} artículos nuevos o con baja), ${r.failed} fallidos, ${r.skippedAlreadyNotified} siguen vigentes sin cambios.`,
     );
   } catch (e) {
     const error = (e as Error).message;

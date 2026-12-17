@@ -106,7 +106,13 @@ async function main() {
     const home = await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 });
     console.error(`[home] HTTP ${home?.status()}`);
     await leftChallenge("home");
-    if (onChallenge()) throw new Error(`Sigue en /testchallengepage tras ${CHALLENGE_WAIT_MS} ms`);
+    if (onChallenge()) {
+      // Un reintento: recargar la home. A veces Turnstile queda colgado y una recarga lo destraba (sin clics automáticos).
+      console.error("[home] challenge persistente: recargando una vez");
+      await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
+      await leftChallenge("home-recarga");
+    }
+    if (onChallenge()) throw new Error(`Sigue en /testchallengepage tras 2 intentos de ${CHALLENGE_WAIT_MS} ms`);
     await humanPause();
     await page.getByRole("button", { name: /accept|agree|allow all/i }).first().click({ timeout: 3000 }).catch(() => {});
     let res = await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
@@ -212,6 +218,8 @@ async function main() {
 
   // 3) Fallback DOM (tarjetas de familia) solo si no hubo nada de Algolia.
   if (all.length === 0) {
+    // Si la página navega justo ahora (p. ej. el challenge de Cloudflare recargándose), page.evaluate lanza
+    // "Execution context was destroyed": se trata como "sin tarjetas" para que la pasada termine con diagnóstico en vez de romperse.
     const tiles: { title: string; price: number; url: string }[] = await page.evaluate(() => {
       const seenU = new Set<string>();
       const out: any[] = [];
@@ -223,6 +231,9 @@ async function main() {
         out.push({ title: a.getAttribute("aria-label") || a.innerText.split("\n")[0], price: Number(m[1].replace(/,/g, "")), url: href });
       });
       return out;
+    }).catch((e) => {
+      console.error(`[dom] no se pudo leer la página: ${(e as Error).message.split("\n")[0]}`);
+      return [];
     });
     for (const t of tiles)
       all.push(validate({ title: t.title, priceUsd: t.price, condition: null, url: t.url, productId: null, source: "dom-family-tile", valid: true }));
@@ -239,7 +250,7 @@ async function main() {
   const listings = results.filter((l) => l.valid).sort((a, b) => a.priceUsd! - b.priceUsd!);
   const discarded = results.filter((l) => !l.valid);
 
-  const html = await page.content();
+  const html = await page.content().catch(() => "");
   const blockedSignals = [
     mainStatus === 403 && "HTTP 403",
     /datadome/i.test(html) && "DataDome",
