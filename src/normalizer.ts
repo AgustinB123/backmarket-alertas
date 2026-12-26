@@ -89,7 +89,7 @@ export function parseCosmeticNote(text: string): string | null {
 /**
  * Normaliza specs. Prioridad por campo: `pickers` (fuente de verdad) → regex sobre título/slug.
  */
-export function normalizeSpecs(listing: Pick<RawListing, "title" | "url">, pickers?: PickerSpecs): NormalizedSpecs {
+export function normalizeSpecs(listing: Pick<RawListing, "title" | "url" | "cosmeticNote">, pickers?: PickerSpecs): NormalizedSpecs {
   const text = `${listing.title} ${slugFromUrl(listing.url) ?? ""}`;
   const pick = <T>(fromPickers: T | null | undefined, fromRegex: () => T | null): [T | null, SpecSource] => {
     if (fromPickers != null) return [fromPickers, "pickers"];
@@ -104,5 +104,12 @@ export function normalizeSpecs(listing: Pick<RawListing, "title" | "url">, picke
     pickers?.screenSize ? parseScreen(pickers.screenSize.replace(/\s?"/, " inch")) : null,
     () => parseScreen(text),
   );
-  return { ram_gb, storage_gb, chip, screen_inch, cosmetic_note: parseCosmeticNote(text), sources: { ram_gb: sRam, storage_gb: sSto, chip: sChip, screen_inch: sScr } };
+  // La nota del título manda; si el título salió del slug (no la menciona), se usa la heredada de la familia (CLAUDE.md: mostrarla siempre).
+  const cosmetic_note = parseCosmeticNote(text) ?? (listing.cosmeticNote?.trim() || null);
+  return { ram_gb, storage_gb, chip, screen_inch, cosmetic_note, sources: { ram_gb: sRam, storage_gb: sSto, chip: sChip, screen_inch: sScr } };
+}
+
+/** RAM (GB) deducida de un slug de producto ("...-32gb-ram-..." o "...-gpu-32-standard-display"); null si no se reconoce. */
+export function ramFromSlug(slug: string): number | null {
+  return parseRam(slug.replace(/-/g, " "));
 }

@@ -122,7 +122,7 @@ export function App() {
                     <p className="font-medium">{r.search_query}</p>
                     <p className="text-xs text-slate-500">máx. {usd(r.max_price_usd)}</p>
                     <p className="mt-0.5 text-xs text-slate-600">
-                      {[r.ram_gb != null && `RAM ${r.ram_gb} GB`, r.storage_gb != null && `SSD ${r.storage_gb} GB`, r.screen_inch != null && `${r.screen_inch}"`].filter(Boolean).join(" · ") || "Sin filtros de specs"}
+                      {[r.ram_gb != null && `RAM ${r.ram_min ? "≥ " : ""}${r.ram_gb} GB`, r.storage_gb != null && `SSD ${r.storage_min ? "≥ " : ""}${r.storage_gb} GB`, r.screen_inch != null && `${r.screen_inch}"`].filter(Boolean).join(" · ") || "Sin filtros de specs"}
                       {r.excluded_terms.length > 0 && ` · excluye: ${r.excluded_terms.join(", ")}`}
                     </p>
                     <p className="mt-1 text-xs text-slate-500">
@@ -133,7 +133,7 @@ export function App() {
                 </div>
                 <div className="mt-2 flex gap-3 text-xs">
                   <button className="text-indigo-700 hover:underline" onClick={() => setEditing(r)}>Editar</button>
-                  <button className="text-indigo-700 hover:underline" onClick={guard(() => api.updateRule(r.id, { search_query: r.search_query, ram_gb: r.ram_gb, storage_gb: r.storage_gb, screen_inch: r.screen_inch, excluded_terms: r.excluded_terms, max_price_usd: r.max_price_usd, active: !r.active }))}>
+                  <button className="text-indigo-700 hover:underline" onClick={guard(() => api.updateRule(r.id, { search_query: r.search_query, ram_gb: r.ram_gb, ram_min: r.ram_min, storage_gb: r.storage_gb, storage_min: r.storage_min, screen_inch: r.screen_inch, excluded_terms: r.excluded_terms, max_price_usd: r.max_price_usd, active: !r.active }))}>
                     {r.active ? "Pausar" : "Activar"}
                   </button>
                   <button

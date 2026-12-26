@@ -144,6 +144,27 @@ Sistema web + scraper + bot de Telegram para buscar modelos de computadoras en *
 
 ---
 
+## 2.1 Auditoría 2026-12-24: el MacBook Pro M1 Pro 32 GB a USD 730 que no alertó
+
+**Causas encontradas (verificadas con `debug/measure-net.json` del 9/12 y `debug/network-json.json` del 24/12):**
+1. **Truncamiento silencioso**: BFS FIFO con `MAX_PRODUCTS = 40` sobre un grafo de 51–60 productos. Los cortados eran casi todos de 32 GB (9 de 11 el 9/12; 18–19 de 20–21 el 24/12). Entre ellos estaba `661fa903` (16" M1 Pro 32/512, Fair $765, el 32 GB más barato). Nada lo reportaba.
+2. **Semántica de reglas**: la RAM era siempre exacta. Una regla "16 GB, máx. $700" excluye un 32 GB por RAM y por precio. Esto es inferido: Neon no se consultó.
+3. **Alias de grados**: un ítem de `grades` puede pertenecer a OTRO productId. Se registraba con la URL/specs del producto consultado (~28 % de los listings, con cruces 16↔32 GB y de SSD).
+4. **Frecuencia real**: el `schedule` de GitHub creó ~3 corridas/día; el 23/12 hubo 2 fallidas y ~21 h sin pasada OK. La Mac además dormía.
+5. **Fallos silenciosos**: el timeout mataba solo `npx` (la PoC seguía y su resultado se descartaba), los jobs cancelados no avisaban, un resumen fallido no marcaba la corrida y podía mandar un latido falso, y el status 200 era sintético tras un challenge.
+6. **Búsqueda como filtro**: tokens de specs en la query ("32GB") dejaban fuera la familia sticker (slug "-32-standard-display"). El matcher concatenaba título + slug, lo que daba falsos positivos (M1 13", M1 Max).
+
+**Cambios:**
+- `src/discovery.ts`: BFS puro con prioridad (semillas → RAM de las reglas → precio de arista). Tope solo de seguridad (150) y deadline. El tope cuenta solo éxitos. Los alias se redirigen a su producto real. Reporta `truncated` y la frontera no revisada con precios. Hay semillas de productos conocidos (`known-products.json`, TTL 14 días) para no depender de un solo seed por componente. Se propaga `cosmeticNote`. Verificado offline con `npm run verify:discovery`: 51/51 productos el 9/12; `661fa903` se pide el 24/12.
+- `scripts/poc-backmarket.ts`: `outcome` explícito (ok/partial/blocked/no-results/network-error/…), status real del documento, espera de Algolia sin carrera, reintentos en `/pickers`, presupuesto total de challenge (240 s), paginación acotada, `POC_EXTRA_QUERIES` opt-in, y evidencia `debug/evidence-<query>.html/png` si el resultado no es ok o cae < 50 % del habitual.
+- `server/scan.ts`: timeout con SIGTERM al grupo de procesos y cierre ordenado; aislamiento por búsqueda; `HTTP 200` + 0 listings = fallo; historial y salud (`src/health.ts`, `src/monitorState.ts`); línea de cobertura en cada resumen.
+- Reglas: `ram_min`/`storage_min` ("16GB+ RAM", sin cambio de esquema; las reglas viejas siguen exactas). La query se compara contra el título O el slug.
+- Anti-spam: la clave `{productId}:{grado}` se mantiene (el uuid identifica la configuración: 0 colisiones). Ahora también es novedad (🔁) un artículo visto por encima del límite que vuelve a estar bajo él (`last-pass.json`, con enfriamiento de 24 h). Se descartó "baja vs. pasada anterior": con precios que oscilan re-alertaba cada 2 h. La ausencia en una pasada parcial no cuenta.
+- `npm run monitor:explain` y `npm run monitor -- --dry-run --explain …`: diagnóstico de "por qué no se alertó".
+- Workflow: `timeout-minutes` 25/18, `MONITOR_STATE_DIR`, aviso también en `cancelled()`, estado copiado al artefacto.
+
+**Pendiente / propuesto (no implementado):** scheduler local con `launchd` como alternativa al `schedule` de GitHub; corregir la regla en Neon (RAM 32 o "16 o más", máximo ≥ $750–800), que la hace el usuario desde la web.
+
 ## 3.0 Decisión de persistencia (2026-12-09): Neon guarda solo reglas
 
 Los listings y sus links **no se guardan de forma permanente** en Neon:
@@ -162,7 +183,7 @@ Back Market publica variantes con nota cosmética en el título, p. ej. `"Ugly M
 
 ## 4. Variables de Entorno
 
-Vigentes: `DATABASE_URL`, `DATABASE_URL_UNPOOLED` (Neon), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; opcionales `CHALLENGE_WAIT_MS`, `CHROME_PROFILE_DIR`, `MONITOR_DRY_RUN`, `MONITOR_VERBOSE`; variable de repo `MONITOR_SEND_ALERTS`. Dónde se cambia cada una: `README.md`. El bloque siguiente es el plan original (Supabase, ya no se usa):
+Vigentes: `DATABASE_URL`, `DATABASE_URL_UNPOOLED` (Neon), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; opcionales `CHALLENGE_WAIT_MS`, `CHALLENGE_BUDGET_MS`, `CHROME_PROFILE_DIR`, `MONITOR_DRY_RUN`, `MONITOR_VERBOSE`, `MONITOR_STATE_DIR`, `MONITOR_HEALTH_REPEAT_HOURS`, `MONITOR_MAX_GAP_HOURS`, `MONITOR_BACK_COOLDOWN_HOURS`, `SCAN_TIMEOUT_MS`, `POC_MAX_PRODUCTS`, `POC_DEADLINE_MS`, `POC_MAX_SEARCH_PAGES`, `POC_EXTRA_QUERIES`; variable de repo `MONITOR_SEND_ALERTS`. Dónde se cambia cada una: `README.md`. El bloque siguiente es el plan original (Supabase, ya no se usa):
 
 ```env
 # Supabase (obsoleto: la base real es Neon)

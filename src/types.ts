@@ -5,6 +5,12 @@ export interface RawListing {
   condition: string | null;
   url: string;
   productId: string | null;
+  /** Origen del dato: "pickers" (BFS de variantes) o "algolia" (hit de búsqueda). */
+  source?: string;
+  /** Specs del ítem `selected` de `/pickers` (fuente de verdad para normalizeSpecs). */
+  pickerSpecs?: PickerSpecs;
+  /** Nota cosmética heredada de la familia ("with sticker marks"...) cuando el título sale del slug y no la menciona. */
+  cosmeticNote?: string | null;
 }
 
 /**
@@ -57,6 +63,10 @@ export interface RuleSpecs {
   ram_gb: number | null;
   storage_gb: number | null;
   screen_inch: number | null;
+  /** true: la RAM es un mínimo ("32 GB o más", término "32GB+ RAM"); false/ausente: RAM exacta (comportamiento histórico). */
+  ram_min?: boolean;
+  /** true: el almacenamiento es un mínimo ("512GB+ SSD"). */
+  storage_min?: boolean;
 }
 
 /** Cuerpo de alta/edición de una regla (lo que envía la web). */
@@ -108,6 +118,30 @@ export interface ScanStatus {
   matched: number;
   /** Resultado del envío de alertas de Telegram tras el escaneo (null si no se llegó a ejecutar). */
   alerts: AlertSummary | null;
+  /** Anomalías de salud detectadas en la pasada (truncado, caída fuerte vs corridas previas, HTTP 200 sin resultados...). */
+  health?: Anomaly[];
+  /** Línea de cobertura por search_query (productos revisados, truncado...), la misma que va en el resumen de Telegram. */
+  coverage?: Record<string, string>;
+  /** Búsquedas que fallaron en esta pasada (las demás siguen y envían su resumen). */
+  failures?: QueryFailure[];
+}
+
+/** Clasificación del resultado de una búsqueda de la PoC. */
+export type PocOutcome = "ok" | "partial" | "blocked" | "no-results" | "network-error" | "launch-failed" | "profile-locked" | "timeout" | "crash";
+
+export interface QueryFailure {
+  query: string;
+  kind: PocOutcome;
+  message: string;
+}
+
+export interface Anomaly {
+  /** Código estable (sirve para no repetir el mismo aviso): "truncated", "drop", "no-results"... */
+  code: string;
+  /** hard = la pasada falló para esa búsqueda; soft = la pasada sirve pero algo anda raro. */
+  severity: "hard" | "soft";
+  query?: string;
+  message: string;
 }
 
 export interface AlertSummary {
@@ -119,6 +153,8 @@ export interface AlertSummary {
   deferred: number;
   /** Mensajes de resumen enviados (uno por regla). */
   digests?: number;
+  /** Resúmenes cuyo envío falló (aunque no tuvieran novedades). */
+  digestErrors?: number;
   error: string | null;
 }
 

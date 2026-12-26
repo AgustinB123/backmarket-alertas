@@ -15,7 +15,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     if (method !== "GET") assertSameOriginJson(req);
 
     if (path === "/api/rules" && method === "GET") return send(res, 200, withCounts(await listRules()));
-    if (path === "/api/rules" && method === "POST") return send(res, 201, withCounts([await createRule(parseRuleInput(await readJson(req)))])[0]);
+    if (path === "/api/rules" && method === "POST") return send(res, 201, withCounts([await createRule(parseRuleInput(await readJson(req), { creating: true }))])[0]);
 
     const m = path.match(/^\/api\/rules\/([^/]+)$/);
     if (m && method === "PUT") return send(res, 200, withCounts([await updateRule(m[1], parseRuleInput(await readJson(req)))])[0]);

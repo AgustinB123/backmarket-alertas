@@ -1,6 +1,6 @@
 import { cleanEnvValue } from "./env.js";
 import type { Digest } from "./alerts.js";
-import type { ListingRow } from "./types.js";
+import type { Anomaly, ListingRow } from "./types.js";
 
 /** Envío a Telegram (Bot API). Credenciales solo desde el entorno; el token nunca se imprime ni viaja en errores. */
 const API = "https://api.telegram.org";
@@ -77,11 +77,13 @@ export function formatDigest(d: Digest): string[] {
   const n = d.entries.length;
   const fresh = d.entries.filter((e) => e.changed);
   const still = d.entries.filter((e) => !e.changed);
-  const newCount = fresh.filter((e) => e.previousPriceUsd == null).length;
-  const dropCount = fresh.length - newCount;
+  const kindOf = (e: Digest["entries"][number]) => e.kind ?? (e.previousPriceUsd != null ? "drop" : "new");
+  const newCount = fresh.filter((e) => kindOf(e) === "new").length;
+  const dropCount = fresh.filter((e) => kindOf(e) === "drop").length;
+  const backCount = fresh.filter((e) => kindOf(e) === "back").length;
   const block = (e: Digest["entries"][number], i: number) => {
     const l = e.listing;
-    const tag = !e.changed ? "" : e.previousPriceUsd != null ? "📉 " : "🆕 ";
+    const tag = !e.changed ? "" : ({ new: "🆕 ", drop: "📉 ", back: "🔁 " } as const)[kindOf(e)];
     const title = SAFE_URL.test(l.url) ? `<a href="${esc(l.url)}">${esc(l.title)}</a>` : esc(l.title);
     const meta = [l.condition ? esc(l.condition) : null, specsOf(l).length ? esc(specsOf(l).join(" · ")) : null].filter(Boolean).join(" · ");
     return [
@@ -91,7 +93,11 @@ export function formatDigest(d: Digest): string[] {
       l.cosmetic_note ? `    ⚠️ <b>Variante cosmética: ${esc(l.cosmetic_note)}</b>` : null,
     ].filter((x) => x !== null).join("\n");
   };
-  const news = [newCount ? `${newCount} nueva${newCount > 1 ? "s" : ""}` : null, dropCount ? `${dropCount} bajó de precio` : null].filter(Boolean).join(" · ");
+  const news = [
+    newCount ? `${newCount} nueva${newCount > 1 ? "s" : ""}` : null,
+    dropCount ? `${dropCount} bajó de precio` : null,
+    backCount ? `${backCount} volvió bajo tu límite` : null,
+  ].filter(Boolean).join(" · ");
   const status = fresh.length
     ? `🔥 <b>¡Hay ofertas nuevas!</b> (${news})`
     : n
@@ -105,10 +111,13 @@ export function formatDigest(d: Digest): string[] {
   const header = (part: number, parts: number) =>
     `🔔 <b>Regla: ${esc(d.searchQuery)}</b> (hasta ${usd(d.maxPriceUsd)})${parts > 1 ? ` · parte ${part}/${parts}` : ""}\n` +
     `🕐 Revisado ${horaAR()} · ${n} resultado${n === 1 ? "" : "s"} bajo tu límite\n` +
+    (d.coverage ? `${esc(d.coverage)}\n` : "") +
     `${status}\n`;
   if (!blocks.length) return [header(1, 1)];
-  // Reparto en mensajes de <= MAX_LEN caracteres (reservando espacio para el encabezado).
-  const room = MAX_LEN - 300;
+  // Reparto en mensajes de <= MAX_LEN caracteres, reservando el largo REAL del encabezado (con la línea de cobertura) + margen
+  // para "parte N/M". Nunca se corta HTML a la mitad: un bloque más largo que el espacio (imposible en la práctica) se recorta
+  // por texto plano.
+  const room = MAX_LEN - header(99, 99).length - 2;
   const chunks: string[][] = [[]];
   let size = 0;
   for (const b of blocks) {
@@ -116,7 +125,10 @@ export function formatDigest(d: Digest): string[] {
     chunks[chunks.length - 1].push(b);
     size += b.length + 2;
   }
-  return chunks.map((c, i) => (header(i + 1, chunks.length) + "\n" + c.join("\n\n")).slice(0, MAX_LEN));
+  return chunks.map((c, i) => {
+    const msg = header(i + 1, chunks.length) + "\n" + c.join("\n\n");
+    return msg.length <= MAX_LEN ? msg : msg.replace(/<[^>]+>/g, "").slice(0, MAX_LEN);
+  });
 }
 
 class RetryableError extends Error {}
@@ -188,7 +200,7 @@ export async function notifyMonitorHeartbeat(detail: string, seconds: number): P
  * Aviso de que el monitor no pudo correr (Chrome se cerró, Turnstile, Neon caído...). Nunca lanza: si Telegram falla solo lo informa.
  * `detail` se recorta y se escapa; el llamador debe haber enmascarado ya cualquier host de base de datos.
  */
-export async function notifyMonitorFailure(detail: string, retryNote = "Se reintentará automáticamente en la próxima hora."): Promise<boolean> {
+export async function notifyMonitorFailure(detail: string, retryNote = "Se reintentará en la próxima pasada programada."): Promise<boolean> {
   const cfg = telegramConfig();
   if (!cfg) return false;
   const text = `⚠️ <b>BackMarket Alertas: la pasada no pudo completarse</b>\n<i>${esc(detail.replace(/\s+/g, " ").slice(0, 400))}</i>\n${retryNote}${runLink()}`;
@@ -197,6 +209,26 @@ export async function notifyMonitorFailure(detail: string, retryNote = "Se reint
     return true;
   } catch (e) {
     console.error(`No se pudo avisar el fallo por Telegram: ${(e as Error).message.split("\n")[0]}`);
+    return false;
+  }
+}
+
+/**
+ * Aviso de salud: la pasada terminó pero algo indica que pudo perderse una oferta (cobertura truncada, caída fuerte vs corridas
+ * previas, cambio de formato, horas sin pasadas). Solo lo llama el worker en modo REAL. Nunca lanza.
+ */
+export async function notifyMonitorHealth(anomalies: Anomaly[]): Promise<boolean> {
+  const cfg = telegramConfig();
+  if (!cfg || !anomalies.length) return false;
+  const lines = anomalies.slice(0, 12).map((a) => `• ${a.query ? `<b>${esc(a.query)}</b>: ` : ""}${esc(a.message)}`);
+  const text =
+    `🩺 <b>BackMarket Alertas: aviso de salud (${horaAR()})</b>\nLa pasada terminó, pero:\n${lines.join("\n")}\n` +
+    `<i>Diagnóstico: npm run monitor:explain -- --ram 32 --max-price 800</i>${runLink()}`;
+  try {
+    await sendTelegramMessage(cfg, text);
+    return true;
+  } catch (e) {
+    console.error(`No se pudo enviar el aviso de salud por Telegram: ${(e as Error).message.split("\n")[0]}`);
     return false;
   }
 }

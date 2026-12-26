@@ -1,4 +1,4 @@
-import { haystack, normalizeText, parseChip } from "./normalizer.js";
+import { haystack, normalizeText, parseChip, slugFromUrl } from "./normalizer.js";
 import type { AlertRule, MatchResult, NormalizedSpecs, RawListing } from "./types.js";
 
 /** Cada palabra de la query debe aparecer en orden (como subsecuencia) en el texto del listing. */
@@ -18,13 +18,18 @@ const normStorage = (gb: number) => (gb >= 1000 && gb % 1000 === 0 ? (gb / 1000)
 
 /**
  * Evalúa un término (required/excluded) contra specs normalizadas o texto libre.
- *  "16GB RAM" -> RAM · "512GB SSD"/"1TB SSD" -> almacenamiento (inequívocos)
+ *  "16GB RAM" -> RAM exacta · "512GB SSD"/"1TB SSD" -> almacenamiento exacto (inequívocos)
+ *  "16GB+ RAM" / "512GB+ SSD" -> MÍNIMO (16 GB o más): un 32 GB cumple una regla "16GB+ RAM"
  *  "16GB" (formato antiguo) -> RAM si ≤128 GB; "512GB"/"1TB" -> almacenamiento
  *  "M1 Pro" -> chip exacto        '14"'/"14-inch" -> pantalla
  *  otro     -> palabra completa en título/slug ("Air", "M2")
  */
 export function termMatches(term: string, specs: NormalizedSpecs, text: string): boolean {
   const t = normalizeText(term);
+  const ramMin = t.match(/^(\d+)\s?gb\+ ram$/);
+  if (ramMin) return specs.ram_gb != null && specs.ram_gb >= Number(ramMin[1]);
+  const ssdMin = t.match(/^(\d+(?:\.\d+)?)\s?(gb|tb)\+ ssd$/);
+  if (ssdMin) return specs.storage_gb != null && specs.storage_gb >= normStorage(ssdMin[2] === "tb" ? Number(ssdMin[1]) * 1024 : Number(ssdMin[1]));
   const ramTerm = t.match(/^(\d+)\s?gb ram$/); // "16GB RAM": inequívoco
   if (ramTerm) return specs.ram_gb === Number(ramTerm[1]);
   const ssdTerm = t.match(/^(\d+(?:\.\d+)?)\s?(gb|tb) ssd$/); // "512GB SSD" / "1TB SSD": inequívoco
@@ -56,7 +61,9 @@ export function evaluate(
   const text = haystack(listing);
   if (!rule.active) reasons.push("regla inactiva");
   if (listing.priceUsd == null) reasons.push("sin precio");
-  if (!matchesQuery(text, rule.search_query)) reasons.push("no coincide con search_query");
+  // Título y slug por separado: concatenados, el "macbook pro" repetido del slug dejaba pasar un M1 de 13" o un M1 Max como "M1 Pro".
+  if (!matchesQuery(normalizeText(listing.title), rule.search_query) && !matchesQuery(normalizeText(slugFromUrl(listing.url) ?? ""), rule.search_query))
+    reasons.push("no coincide con search_query");
   for (const t of rule.required_terms) if (!termMatches(t, specs, text)) reasons.push(`falta "${t}"`);
   for (const t of rule.excluded_terms) if (termMatches(t, specs, text)) reasons.push(`excluido "${t}"`);
   const matches = reasons.length === 0;

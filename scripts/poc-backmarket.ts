@@ -1,10 +1,46 @@
-import { chromium, type Page, type Response } from "playwright";
-import { mkdir, writeFile } from "node:fs/promises";
+import { chromium, type BrowserContext, type Page, type Response } from "playwright";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import {
+  discover, familyFilterFor, parseUsd, titleFromSlug, type DiscoveryResult, type FetchResult, type Seed, type SeedSource,
+} from "../src/discovery.js";
+import { parseCosmeticNote, ramFromSlug } from "../src/normalizer.js";
+import type { PocOutcome } from "../src/types.js";
 
+/**
+ * PoC / worker de scraping de Back Market (en-us) para UNA búsqueda.
+ *   npx tsx scripts/poc-backmarket.ts "MacBook Pro M1 Pro"
+ * Acceso: Chrome real (channel "chrome"), visible, perfil persistente (CHROME_PROFILE_DIR). Fuentes: semillas de Algolia + HTML
+ * de la búsqueda (+ productos ya conocidos, POC_SEED_FILE) y recorrido de variantes por /pickers (src/discovery.ts).
+ * Siempre escribe un resultado (POC_OUT, por defecto debug/poc-results.json) con `outcome` y diagnósticos, aun si falla.
+ *
+ * Variables (todas opcionales):
+ *   POC_MAX_PRODUCTS=150      seguro anti-bucle del recorrido (el grafo M1 Pro tiene ~60 productos)
+ *   POC_DEADLINE_MS=480000    tiempo total; al vencer, corta el recorrido y guarda lo parcial (truncated: "deadline")
+ *   CHALLENGE_WAIT_MS=15000   espera por cada challenge de Cloudflare; CHALLENGE_BUDGET_MS=240000 tope total de esas esperas
+ *   POC_EXTRA_QUERIES="a|b"   búsquedas EXTRA solo para sembrar (máx. 2; apagado por defecto: cada una es otra navegación)
+ *   POC_MAX_SEARCH_PAGES=2    páginas de resultados a leer como máximo, solo si la búsqueda muestra paginación
+ *   POC_PRIORITY_RAM=32       RAM (GB, separadas por coma) a explorar primero
+ *   POC_SEED_FILE, POC_BASELINE_LISTINGS, POC_RUN_ID, POC_NET_OUT: los pasa server/scan.ts.
+ */
 const BASE = "https://www.backmarket.com";
 const query = process.argv[2] ?? "MacBook Pro M1 Pro";
 const DEBUG_DIR = "debug";
-const MAX_PRODUCTS = 40; // tope de productos (uuid) a explorar vía pickers
+const env = process.env;
+const posInt = (v: string | undefined, def: number) => (v && Number.isFinite(Number(v)) && Number(v) > 0 ? Math.floor(Number(v)) : def);
+const OUT = env.POC_OUT || `${DEBUG_DIR}/poc-results.json`;
+const NET_OUT = env.POC_NET_OUT || `${DEBUG_DIR}/network-json.json`;
+const MAX_PRODUCTS = posInt(env.POC_MAX_PRODUCTS, 150);
+const DEADLINE_MS = posInt(env.POC_DEADLINE_MS, 8 * 60_000);
+const CHALLENGE_WAIT_MS = posInt(env.CHALLENGE_WAIT_MS, 15_000);
+const CHALLENGE_BUDGET_MS = posInt(env.CHALLENGE_BUDGET_MS, 4 * 60_000);
+const MAX_SEARCH_PAGES = Math.min(posInt(env.POC_MAX_SEARCH_PAGES, 2), 5);
+const EXTRA_QUERIES = (env.POC_EXTRA_QUERIES ?? "").split("|").map((q) => q.trim()).filter((q) => q && q !== query).slice(0, 2);
+const PRIORITY_RAM = (env.POC_PRIORITY_RAM ?? "").split(",").map(Number).filter((n) => Number.isFinite(n) && n > 0);
+const BASELINE = Number(env.POC_BASELINE_LISTINGS) || null;
+const t0 = Date.now();
+const deadlineAt = t0 + DEADLINE_MS;
+const family = familyFilterFor(query);
 
 interface Listing {
   title: string;
@@ -15,231 +51,367 @@ interface Listing {
   source: "pickers" | "algolia" | "dom-family-tile";
   valid: boolean;
   invalidReason?: string;
+  pickerSpecs?: Record<string, string>;
+  cosmeticNote?: string | null;
 }
-
-const GRADE_CODES: Record<string, number> = { Fair: 12, Good: 11, Excellent: 10, Premium: 9 };
-const parseUsd = (v: unknown): number | null => {
-  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.replace(/[^0-9.]/g, "")) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : null;
-};
-const titleFromSlug = (slug: string) =>
-  slug.split("-").map((w) => (/^\d/.test(w) || w.length <= 2 ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1))).join(" ");
-
-// La query debe aparecer en orden (como subsecuencia de palabras) dentro del slug.
-const matchesQuery = (slug: string) => {
-  const words = slug.toLowerCase().split("-");
-  let i = 0;
-  for (const t of query.toLowerCase().split(/\s+/)) {
-    const j = words.indexOf(t, i);
-    if (j === -1) return false;
-    i = j + 1;
-  }
-  return true;
-};
 
 const validate = (l: Listing): Listing => {
   if (l.priceUsd == null) return { ...l, valid: false, invalidReason: "sin precio numérico" };
-  if (!/^https:\/\/www\.backmarket\.com\/en-us\/p\/.+\/[0-9a-f-]{36}/.test(l.url) && l.source !== "dom-family-tile")
-    return { ...l, valid: false, invalidReason: "URL de listing inválida" };
   if (l.source === "dom-family-tile") return { ...l, valid: false, invalidReason: "tarjeta de familia (precio 'desde'), no es un listing" };
+  if (!/^https:\/\/www\.backmarket\.com\/en-us\/p\/.+\/[0-9a-f-]{36}/.test(l.url)) return { ...l, valid: false, invalidReason: "URL de listing inválida" };
   return { ...l, valid: true };
 };
 
-async function pickers(page: Page, productId: string, grade = 12) {
-  return page.evaluate(
-    async ({ id, grade }) => {
-      const r = await fetch(
-        `/product-page/products/${id}/pickers?cheapest_for_first_picker=true&grade=${grade}&premium_grade=true&show_out_of_stock_grade_aliases=true`,
-        { headers: { accept: "application/json" } },
+const firstLine = (e: unknown) => String((e as Error)?.message ?? e).split("\n")[0].slice(0, 300);
+
+/** Clasifica un error de Playwright/red para que el aviso diga qué pasó y qué hacer. */
+function classify(msg: string, phase: string): PocOutcome {
+  if (/ProcessSingleton|already in use|existing browser session|user data directory is already/i.test(msg)) return "profile-locked";
+  if (phase === "launch") return "launch-failed";
+  if (/testchallengepage|challenge/i.test(msg)) return "blocked";
+  if (/net::ERR_|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|Failed to fetch|NetworkError/i.test(msg)) return "network-error";
+  if (/Timeout \d+ms exceeded/i.test(msg)) return "network-error";
+  return "crash";
+}
+
+// ---- estado de la corrida (se escribe SIEMPRE en finally) ----
+let phase = "launch";
+let fatal: { outcome: PocOutcome; error: string } | null = null;
+let abortReason: string | null = null;
+let context: BrowserContext | null = null;
+let page: Page | null = null;
+const netLog: { url: string; status: number; size: number; body: unknown }[] = [];
+const pendingParses: Promise<void>[] = [];
+const algoliaHits: { hit: any; tag: SeedSource }[] = [];
+let algoliaResponses = 0;
+let algoliaNbHits: number | null = null;
+const statuses: { url: string; status: number }[] = [];
+const challenges: { where: string; resolved: boolean; ms: number }[] = [];
+const navigationErrors: string[] = [];
+let challengeSpent = 0;
+let hitTag: SeedSource = "algolia";
+const ssrSeeds = new Map<string, string>(); // uuid -> slug (anclas /p/{slug}/{uuid} del HTML)
+const search = { status: null as number | null, statusSource: "none" as "document" | "inferred" | "none", finalUrl: "", pagesVisited: 0, paginationDetected: false };
+const extra: { query: string; ok: boolean; seedsAdded: number; error?: string }[] = [];
+let discovery: DiscoveryResult | null = null;
+const timings: Record<string, number> = {};
+const mark = (k: string) => (timings[k] = Date.now() - t0);
+
+process.on("SIGTERM", () => (abortReason ??= "sigterm"));
+process.on("SIGINT", () => (abortReason ??= "sigint"));
+
+const searchUrlFor = (q: string) => `${BASE}/en-us/search?q=${encodeURIComponent(q)}`;
+const searchUrl = searchUrlFor(query);
+const onChallenge = (p: Page) => p.url().includes("/testchallengepage") || p.url().includes("__cf_chl_");
+const looksLikeChallenge = async (p: Page) => onChallenge(p) || /^(just a moment|attention required|un momento)/i.test((await p.title().catch(() => "")).trim());
+
+/** Espera a que Cloudflare devuelva la página pedida, dentro de un presupuesto TOTAL de esperas (no 5 × CHALLENGE_WAIT_MS). */
+async function leftChallenge(p: Page, where: string, cap = CHALLENGE_WAIT_MS) {
+  if (!(await looksLikeChallenge(p))) return;
+  const wait = Math.max(0, Math.min(cap, CHALLENGE_BUDGET_MS - challengeSpent));
+  const s = Date.now();
+  if (wait > 0) {
+    // Sondeo cada 1 s: sirve tanto si redirige a /testchallengepage como si sirve el challenge en la misma URL ("Just a moment...").
+    while (Date.now() - s < wait && (await looksLikeChallenge(p))) await p.waitForTimeout(1000).catch(() => {});
+  }
+  const ms = Date.now() - s;
+  challengeSpent += ms;
+  const resolved = !(await looksLikeChallenge(p));
+  challenges.push({ where, resolved, ms });
+  console.error(`[challenge:${where}] ${resolved ? "resuelto" : "NO se resolvió"} tras ${ms} ms (límite ${wait} ms; usado ${challengeSpent}/${CHALLENGE_BUDGET_MS} ms)`);
+}
+
+const humanPause = (p: Page, min = 2000, spread = 2500) => p.waitForTimeout(min + Math.random() * spread).catch(() => {});
+
+async function collectSsrAnchors(p: Page) {
+  const links: string[] = await p
+    .evaluate(() => [...document.querySelectorAll<HTMLAnchorElement>('a[href*="/p/"]')].map((a) => a.getAttribute("href") ?? ""))
+    .catch(() => []);
+  for (const href of links) {
+    const m = href.match(/\/p\/([^/?]+)\/([0-9a-f-]{36})/);
+    if (m && family(m[1]) && !ssrSeeds.has(m[2])) ssrSeeds.set(m[2], m[1]);
+  }
+}
+
+/** Espera a que llegue y se procese la respuesta de Algolia (antes se leía a los 2 s y a veces llegaba tarde: semillas del HTML). */
+let algoliaSeen = 0; // respuestas de Algolia recibidas (se cuenta al llegar, antes de parsear el cuerpo)
+let algoliaSeenAtNav = 0;
+async function settleAlgolia(p: Page, timeout: number) {
+  if (algoliaSeen === algoliaSeenAtNav)
+    await p.waitForResponse((r) => r.url().includes("search.backmarket.com"), { timeout }).catch(() => null);
+  await p.waitForTimeout(500).catch(() => {});
+  await Promise.allSettled(pendingParses);
+}
+
+async function gotoSearch(p: Page, url: string, where: string) {
+  algoliaSeenAtNav = algoliaSeen;
+  const res = await p.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  console.error(`[${where}] respuesta inicial HTTP ${res?.status()}`);
+  await leftChallenge(p, where);
+  return res;
+}
+
+async function navigate(p: Page) {
+  phase = "home";
+  const home = await p.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  console.error(`[home] HTTP ${home?.status()}`);
+  await leftChallenge(p, "home");
+  if (await looksLikeChallenge(p)) {
+    // Un reintento: recargar la home. A veces Turnstile queda colgado y una recarga lo destraba (sin clics automáticos).
+    console.error("[home] challenge persistente: recargando una vez");
+    await p.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch((e) => navigationErrors.push(`home-recarga: ${firstLine(e)}`));
+    await leftChallenge(p, "home-recarga");
+  }
+  if (await looksLikeChallenge(p)) throw new Error(`Sigue en el challenge de Cloudflare (/testchallengepage) tras 2 intentos en la home`);
+  mark("home");
+  await humanPause(p);
+  await p.getByRole("button", { name: /accept|agree|allow all/i }).first().click({ timeout: 3000 }).catch(() => {});
+
+  phase = "search";
+  await gotoSearch(p, searchUrl, "search");
+  if (await looksLikeChallenge(p)) {
+    console.error("[search] challenge persistente: reintentando una vez desde la home");
+    await p.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch((e) => navigationErrors.push(`home-reintento: ${firstLine(e)}`));
+    await leftChallenge(p, "home-reintento");
+    await humanPause(p, 3000, 3000);
+    await gotoSearch(p, searchUrl, "search-reintento");
+  }
+  if (await looksLikeChallenge(p)) return;
+  await p.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => {});
+  await settleAlgolia(p, 10_000);
+  await collectSsrAnchors(p);
+  search.pagesVisited = 1;
+  mark("search");
+
+  // Paginación acotada: solo si la página muestra un paginador de resultados; se siguen sus propios enlaces (no se inventa el parámetro).
+  const pageLinks: string[] = await p
+    .evaluate(() =>
+      [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label*="agination" i] a[href], [data-test*="pagination" i] a[href]')].map((a) => a.href),
+    )
+    .catch(() => []);
+  const nextPages = [...new Set(pageLinks.filter((h) => h.includes("/en-us/search") && h !== p.url()))].slice(0, MAX_SEARCH_PAGES - 1);
+  search.paginationDetected = pageLinks.length > 0;
+  for (const href of nextPages) {
+    if (Date.now() > deadlineAt - 60_000 || abortReason) break;
+    await humanPause(p, 1500, 2000);
+    try {
+      await gotoSearch(p, href, `search-p${search.pagesVisited + 1}`);
+      if (await looksLikeChallenge(p)) break;
+      await p.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+      await settleAlgolia(p, 5_000);
+      await collectSsrAnchors(p);
+      search.pagesVisited++;
+    } catch (e) {
+      navigationErrors.push(`paginación: ${firstLine(e)}`);
+      break;
+    }
+  }
+
+  // Búsquedas extra (opt-in) SOLO para conseguir semillas; nunca filtran el recorrido. Si aparece un challenge se dejan de hacer.
+  for (const q of EXTRA_QUERIES) {
+    if (Date.now() > deadlineAt - 90_000 || abortReason) break;
+    const beforeHits = algoliaHits.length;
+    const beforeSsr = ssrSeeds.size;
+    hitTag = "extra-query";
+    await humanPause(p, 3000, 3000);
+    try {
+      await gotoSearch(p, searchUrlFor(q), "search-extra");
+      if (await looksLikeChallenge(p)) {
+        extra.push({ query: q, ok: false, seedsAdded: 0, error: "challenge" });
+        break;
+      }
+      await p.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+      await settleAlgolia(p, 8_000);
+      await collectSsrAnchors(p);
+      extra.push({ query: q, ok: true, seedsAdded: algoliaHits.length - beforeHits + ssrSeeds.size - beforeSsr });
+    } catch (e) {
+      extra.push({ query: q, ok: false, seedsAdded: 0, error: firstLine(e) });
+      break;
+    } finally {
+      hitTag = "algolia";
+    }
+  }
+  if (await looksLikeChallenge(p)) {
+    // La página 1 ya dio semillas y una página siguiente (paginación o búsqueda extra) cayó en un challenge: volver a una página normal para que los fetch de /pickers salgan desde el sitio y no desde el challenge.
+    await p.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch((e) => navigationErrors.push(`volver: ${firstLine(e)}`));
+    await leftChallenge(p, "volver", 20_000);
+  }
+}
+
+async function loadKnownSeeds(): Promise<Seed[]> {
+  if (!env.POC_SEED_FILE) return [];
+  try {
+    const arr = JSON.parse(await readFile(env.POC_SEED_FILE, "utf8")) as { id: string; slug?: string; cosmeticNote?: string | null }[];
+    return arr.filter((s) => /^[0-9a-f-]{36}$/.test(s.id) && (!s.slug || family(s.slug))).slice(0, 200).map((s) => ({ ...s, source: "known" as const }));
+  } catch (e) {
+    console.error(`[semillas] no se pudo leer POC_SEED_FILE: ${firstLine(e)}`);
+    return [];
+  }
+}
+
+/** /pickers desde la página (mismo request que hace la web), con timeout, un reintento y pausa humana entre pedidos. */
+function makeFetcher(p: Page) {
+  let first = true;
+  const once = async (id: string): Promise<FetchResult> => {
+    try {
+      const r = await p.evaluate(
+        async ({ id }) => {
+          try {
+            const res = await fetch(
+              `/product-page/products/${id}/pickers?cheapest_for_first_picker=true&grade=12&premium_grade=true&show_out_of_stock_grade_aliases=true`,
+              { headers: { accept: "application/json" }, signal: AbortSignal.timeout(15_000) },
+            );
+            if (!res.ok) return { ok: false as const, status: res.status };
+            const ct = res.headers.get("content-type") ?? "";
+            if (!ct.includes("json")) return { ok: false as const, status: res.status, message: `no-json (${ct.slice(0, 40)})` };
+            return { ok: true as const, data: await res.json() };
+          } catch (e) {
+            const name = (e as Error).name;
+            return { ok: false as const, status: name === "TimeoutError" || name === "AbortError" ? ("timeout" as const) : ("exception" as const), message: String((e as Error).message).slice(0, 200) };
+          }
+        },
+        { id },
       );
-      return r.ok ? await r.json() : { error: r.status };
-    },
-    { id: productId, grade },
-  );
+      return r as FetchResult;
+    } catch (e) {
+      // "Execution context was destroyed" (la página navegó, p. ej. un challenge): esperar a que cargue y reintentar una vez.
+      await p.waitForLoadState("domcontentloaded", { timeout: 15_000 }).catch(() => {});
+      return { ok: false, status: "exception", message: firstLine(e) };
+    }
+  };
+  return async (id: string): Promise<FetchResult> => {
+    if (!first) await p.waitForTimeout(200 + Math.random() * 300).catch(() => {});
+    first = false;
+    let r = await once(id);
+    if (!r.ok && (r.status === "exception" || r.status === "timeout" || r.status === 429 || (typeof r.status === "number" && r.status >= 500))) {
+      if (await looksLikeChallenge(p)) await leftChallenge(p, "pickers", 30_000);
+      await p.waitForTimeout(1500).catch(() => {});
+      r = await once(id);
+    }
+    if (!r.ok) console.error(`[pickers] ${id} -> ${r.status}${r.message ? ` (${r.message})` : ""}`);
+    return r;
+  };
 }
 
 async function main() {
   await mkdir(DEBUG_DIR, { recursive: true });
   // CHROME_PROFILE_DIR permite que un runner (CI) conserve el perfil fuera del workspace; por defecto debug/chrome-profile.
-  const context = await chromium.launchPersistentContext(process.env.CHROME_PROFILE_DIR || `${DEBUG_DIR}/chrome-profile`, {
+  context = await chromium.launchPersistentContext(env.CHROME_PROFILE_DIR || `${DEBUG_DIR}/chrome-profile`, {
     channel: "chrome",
     headless: false,
     viewport: { width: 1366, height: 850 },
     locale: "en-US",
     args: ["--disable-blink-features=AutomationControlled"],
+    timeout: 90_000,
+    // Las señales las manejan los handlers de este script (cortan el recorrido, guardan lo parcial y cierran el contexto en finish()).
+    // Con los de Playwright, Ctrl+C cerraba todo y salía con 130 sin escribir el resultado.
+    handleSIGINT: false,
+    handleSIGTERM: false,
+    handleSIGHUP: false,
   });
-  const page = context.pages()[0] ?? (await context.newPage());
-
-  const netLog: { url: string; status: number; size: number; body: unknown }[] = [];
-  const algoliaHits: any[] = [];
-  const statuses: { url: string; status: number }[] = [];
-  page.on("response", async (res: Response) => {
+  mark("launch");
+  const p = (page = context.pages()[0] ?? (await context.newPage()));
+  p.on("response", (res: Response) => {
     const url = res.url();
     if (res.request().resourceType() === "document") statuses.push({ url, status: res.status() });
+    if (url.startsWith(`${BASE}/en-us/search`) && res.request().resourceType() === "document" && hitTag === "algolia") {
+      search.status = res.status();
+      search.statusSource = "document";
+    }
     if (!(res.headers()["content-type"] ?? "").includes("json")) return;
     // Solo APIs relevantes: búsqueda (Algolia) y product-page. Se descartan reviews, trackers, banners.
     if (!/search\.backmarket\.com|\/product-page\/products\//.test(url)) return;
-    try {
-      const body = await res.json();
-      netLog.push({ url, status: res.status(), size: JSON.stringify(body).length, body });
-      if (url.includes("search.backmarket.com"))
-        for (const r of (body as any).results ?? []) if (/backbox_model/.test(r.index)) algoliaHits.push(...(r.hits ?? []));
-    } catch {}
+    const tag = hitTag;
+    if (url.includes("search.backmarket.com")) algoliaSeen++;
+    pendingParses.push(
+      (async () => {
+        try {
+          const body = await res.json();
+          netLog.push({ url, status: res.status(), size: JSON.stringify(body).length, body });
+          if (url.includes("search.backmarket.com")) {
+            algoliaResponses++;
+            for (const r of (body as any).results ?? [])
+              if (/backbox_model/.test(r.index)) {
+                if (tag === "algolia") algoliaNbHits = r.nbHits ?? null;
+                for (const hit of r.hits ?? []) algoliaHits.push({ hit, tag });
+              }
+          }
+        } catch {}
+      })(),
+    );
   });
 
-  const searchUrl = `${BASE}/en-us/search?q=${encodeURIComponent(query)}`;
-  let mainStatus: number | null = null;
-  // Cloudflare Turnstile redirige a /testchallengepage y, si el navegador es aceptado, vuelve solo a la página pedida.
-  // El tiempo que tarda varía (en una Mac a veces >15 s; en un runner de datacenter más), así que la espera es configurable.
-  const CHALLENGE_WAIT_MS = Number(process.env.CHALLENGE_WAIT_MS ?? 15000);
-  const onChallenge = () => page.url().includes("/testchallengepage");
-  let hadChallenge = false;
-  const leftChallenge = async (label: string) => {
-    if (!onChallenge()) return;
-    hadChallenge = true;
-    const t0 = Date.now();
-    await page.waitForURL((u) => !u.pathname.includes("/testchallengepage"), { timeout: CHALLENGE_WAIT_MS }).catch(() => {});
-    console.error(`[challenge:${label}] ${onChallenge() ? "NO se resolvió" : "resuelto"} tras ${Date.now() - t0} ms (límite ${CHALLENGE_WAIT_MS} ms)`);
-  };
-  const humanPause = (min = 2000, spread = 2500) => page.waitForTimeout(min + Math.random() * spread);
   try {
-    const home = await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 });
-    console.error(`[home] HTTP ${home?.status()}`);
-    await leftChallenge("home");
-    if (onChallenge()) {
-      // Un reintento: recargar la home. A veces Turnstile queda colgado y una recarga lo destraba (sin clics automáticos).
-      console.error("[home] challenge persistente: recargando una vez");
-      await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
-      await leftChallenge("home-recarga");
-    }
-    if (onChallenge()) throw new Error(`Sigue en /testchallengepage tras 2 intentos de ${CHALLENGE_WAIT_MS} ms`);
-    await humanPause();
-    await page.getByRole("button", { name: /accept|agree|allow all/i }).first().click({ timeout: 3000 }).catch(() => {});
-    let res = await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
-    console.error(`[search] respuesta inicial HTTP ${res?.status()}`);
-    await leftChallenge("search");
-    if (onChallenge()) {
-      // Un reintento: volver a la home (la cookie de Cloudflare ya pudo emitirse) y repetir la búsqueda.
-      console.error("[search] challenge persistente: reintentando una vez desde la home");
-      await page.goto(`${BASE}/en-us`, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
-      await leftChallenge("home-reintento");
-      await humanPause(3000, 3000);
-      res = await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
-      console.error(`[search-reintento] respuesta inicial HTTP ${res?.status()}`);
-      await leftChallenge("search-reintento");
-    }
-    // El 403 inicial puede ser la página del challenge ya superado: el estado real es el de la página final.
-    mainStatus = onChallenge() ? 403 : hadChallenge ? 200 : (res?.status() ?? null);
-    console.error(`[search] HTTP ${mainStatus} ${page.url()}`);
-    await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
-    await page.waitForTimeout(2000);
+    await navigate(p);
   } catch (e) {
-    console.error("[error] navegación:", (e as Error).message);
+    navigationErrors.push(`${phase}: ${firstLine(e)}`);
+    console.error("[error] navegación:", firstLine(e));
+    if (await looksLikeChallenge(p)) fatal = { outcome: "blocked", error: firstLine(e) };
+    else if (!algoliaHits.length && !ssrSeeds.size) fatal = { outcome: classify(String((e as Error).message), phase), error: firstLine(e) };
   }
-
-  const all: Listing[] = [];
-
-  // 1) Semillas: hits de Algolia (cada hit = un producto/uuid con su mejor precio).
-  const seeds = new Map<string, { slug: string; title: string }>();
-  for (const h of algoliaHits) {
-    const p = h.link_grade_v2?.params;
-    if (!p?.uuid) continue;
-    all.push(
-      validate({
-        title: h.title,
-        priceUsd: parseUsd(h.price),
-        condition: h.backbox_grade_label ?? null,
-        url: String(h.link_grade_v2.href).split("?")[0] + `?l=${h.backbox_grade_value}`,
-        productId: p.uuid,
-        source: "algolia",
-        valid: true,
-      }),
-    );
-    if (matchesQuery(p.slugV2)) seeds.set(p.uuid, { slug: p.slugV2, title: h.title });
+  search.finalUrl = p.url();
+  if (await looksLikeChallenge(p)) {
+    fatal ??= { outcome: "blocked", error: "La búsqueda quedó en el challenge de Cloudflare" };
+    return;
   }
+  if (fatal) return;
 
-  // Si la búsqueda llegó renderizada en el servidor (Nuxt SSR) no hay consulta a Algolia: los resultados vienen en el HTML.
-  // Cada tarjeta enlaza a /p/{slug}/{uuid}; ese uuid es un producto válido para /pickers, así que se usa como semilla.
-  let seedsFrom = "algolia";
-  if (seeds.size === 0 && mainStatus === 200) {
-    const links: string[] = await page
-      .evaluate(() => [...document.querySelectorAll<HTMLAnchorElement>('a[href*="/p/"]')].map((a) => a.getAttribute("href") ?? ""))
-      .catch(() => []);
-    for (const href of links) {
-      const m = href.match(/\/p\/([^/?]+)\/([0-9a-f-]{36})/);
-      if (m && matchesQuery(m[1]) && !seeds.has(m[2])) seeds.set(m[2], { slug: m[1], title: titleFromSlug(m[1]) });
-    }
-    seedsFrom = "html-ssr";
+  // Semillas: Algolia (siempre), anclas del HTML (siempre, no solo como respaldo) y productos ya conocidos (corridas anteriores).
+  phase = "seeds";
+  const seeds = new Map<string, Seed>();
+  for (const { hit, tag } of algoliaHits) {
+    const prm = hit.link_grade_v2?.params;
+    if (!prm?.uuid || !prm.slugV2 || !family(prm.slugV2) || seeds.has(prm.uuid)) continue;
+    seeds.set(prm.uuid, { id: prm.uuid, slug: prm.slugV2, title: hit.title, source: tag, cosmeticNote: parseCosmeticNote(hit.title ?? "") ?? parseCosmeticNote(hit.title_model ?? "") });
   }
-
-  // Diagnóstico siempre visible en el log del worker: distingue "sin consulta a Algolia" de "consulta sin resultados".
+  for (const [id, slug] of ssrSeeds) if (!seeds.has(id)) seeds.set(id, { id, slug, title: titleFromSlug(slug), source: "ssr" });
+  const known = await loadKnownSeeds();
+  for (const s of known) if (!seeds.has(s.id)) seeds.set(s.id, s);
   console.error(
-    `[diag] url=${page.url()} título="${(await page.title().catch(() => "")).slice(0, 60)}" json_capturados=${netLog.length} algolia_hits=${algoliaHits.length} semillas=${seeds.size} (${seedsFrom}) ` +
-      `algolia_respuestas=${netLog.filter((n) => n.url.includes("search.backmarket.com")).length}`,
+    `[diag] url=${p.url()} título="${(await p.title().catch(() => "")).slice(0, 60)}" algolia_respuestas=${algoliaResponses} algolia_hits=${algoliaHits.length} ` +
+      `semillas=${seeds.size} (algolia=${[...seeds.values()].filter((s) => s.source === "algolia").length}, html=${[...seeds.values()].filter((s) => s.source === "ssr").length}, conocidas=${known.length})`,
   );
 
-  // 2) BFS por /pickers: por producto, todas las condiciones con precio; y variantes vecinas (RAM, SSD, chip, color, pantalla).
-  const queue = [...seeds.keys()];
-  const seen = new Set<string>();
-  while (queue.length && seen.size < MAX_PRODUCTS && mainStatus === 200) {
-    const id = queue.shift()!;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const data = await pickers(page, id);
-    if (data.error || !data.pickerGroups) {
-      console.error(`[pickers] ${id} -> ${data.error ?? "sin pickerGroups"}`);
-      continue;
-    }
-    const groups: any[] = data.pickerGroups;
-    const grades = groups.find((g) => g.id === "grades")?.items ?? [];
-    const self = groups.flatMap((g) => g.items).find((i) => i.productId === id && i.slug);
-    const slug: string | undefined = self?.slug;
-    if (!slug) continue;
-    const title = seeds.get(id)?.title ?? titleFromSlug(slug);
-    for (const g of grades) {
-      if (!g.available || !g.acquirable) continue;
-      const code = g.parameters?.grade?.value ?? GRADE_CODES[g.label];
-      all.push(
-        validate({
-          title,
-          priceUsd: parseUsd(g.price?.amount),
-          condition: g.label ?? null,
-          url: `${BASE}/en-us/p/${slug}/${id}?l=${code}`,
-          productId: id,
-          source: "pickers",
-          valid: true,
-        }),
-      );
-    }
-    for (const g of groups.filter((g) => g.id !== "grades"))
-      for (const it of g.items)
-        if (it.productId && it.available && it.slug && matchesQuery(it.slug) && !seen.has(it.productId)) queue.push(it.productId);
-  }
+  phase = "bfs";
+  discovery = await discover({
+    seeds: [...seeds.values()],
+    fetchPickers: makeFetcher(p),
+    familyFilter: family,
+    maxProducts: MAX_PRODUCTS,
+    deadlineAt: deadlineAt - 20_000, // margen para escribir resultados y cerrar Chrome
+    priorityRamGb: PRIORITY_RAM,
+    shouldStop: () => abortReason,
+  });
+  mark("bfs");
+  const d = discovery;
+  console.error(
+    `[bfs] explorados=${d.explored.length} truncado=${d.truncated || "no"} frontera=${d.frontier.length} alias_redirigidos=${d.stats.aliasRedirected} ` +
+      `errores=${JSON.stringify(d.stats.errors)} filtrados_por_familia=${d.stats.filteredByQuery}`,
+  );
+}
 
-  // 3) Fallback DOM (tarjetas de familia) solo si no hubo nada de Algolia.
-  if (all.length === 0) {
-    // Si la página navega justo ahora (p. ej. el challenge de Cloudflare recargándose), page.evaluate lanza
-    // "Execution context was destroyed": se trata como "sin tarjetas" para que la pasada termine con diagnóstico en vez de romperse.
-    const tiles: { title: string; price: number; url: string }[] = await page.evaluate(() => {
-      const seenU = new Set<string>();
-      const out: any[] = [];
-      document.querySelectorAll<HTMLAnchorElement>('a[href*="/p/"]').forEach((a) => {
-        const href = a.href.split("?")[0];
-        const m = a.closest("div")?.parentElement?.innerText.match(/\$\s?([\d,]+(?:\.\d{2})?)/);
-        if (seenU.has(href) || !m) return;
-        seenU.add(href);
-        out.push({ title: a.getAttribute("aria-label") || a.innerText.split("\n")[0], price: Number(m[1].replace(/,/g, "")), url: href });
-      });
-      return out;
-    }).catch((e) => {
-      console.error(`[dom] no se pudo leer la página: ${(e as Error).message.split("\n")[0]}`);
-      return [];
+function summarize() {
+  const all: Listing[] = [];
+  const discarded: Listing[] = [];
+  // Hits de Algolia: solo los de la familia buscada (los M2–M5 del autocompletado eran ruido que el matcher descartaba después).
+  for (const { hit } of algoliaHits) {
+    const prm = hit.link_grade_v2?.params;
+    if (!prm?.uuid) continue;
+    const l = validate({
+      title: hit.title,
+      priceUsd: parseUsd(hit.price),
+      condition: hit.backbox_grade_label ?? null,
+      url: String(hit.link_grade_v2.href).split("?")[0] + `?l=${hit.backbox_grade_value}`,
+      productId: prm.uuid,
+      source: "algolia",
+      valid: true,
+      cosmeticNote: parseCosmeticNote(hit.title ?? "") ?? parseCosmeticNote(hit.title_model ?? ""),
     });
-    for (const t of tiles)
-      all.push(validate({ title: t.title, priceUsd: t.price, condition: null, url: t.url, productId: null, source: "dom-family-tile", valid: true }));
+    if (prm.slugV2 && !family(prm.slugV2)) discarded.push({ ...l, valid: false, invalidReason: "no es de la familia buscada" });
+    else all.push(l);
   }
-
-  // Dedup por URL (conserva el de pickers sobre el de algolia).
+  for (const l of discovery?.listings ?? []) all.push(validate({ ...l, pickerSpecs: l.pickerSpecs as Record<string, string> }));
+  // Dedup por URL+condición: gana pickers (precio del grado propio) sobre el hit de Algolia del mismo producto y grado.
   const byUrl = new Map<string, Listing>();
   for (const l of all) {
     const key = l.url.split("?")[0] + "|" + (l.condition ?? "");
@@ -248,44 +420,113 @@ async function main() {
   }
   const results = [...byUrl.values()];
   const listings = results.filter((l) => l.valid).sort((a, b) => a.priceUsd! - b.priceUsd!);
-  const discarded = results.filter((l) => !l.valid);
+  return { listings, discarded: [...discarded, ...results.filter((l) => !l.valid)] };
+}
 
-  const html = await page.content().catch(() => "");
-  const blockedSignals = [
-    mainStatus === 403 && "HTTP 403",
-    /datadome/i.test(html) && "DataDome",
-    page.url().includes("/testchallengepage") && "Cloudflare challenge",
-  ].filter(Boolean) as string[];
-  if (blockedSignals.length || listings.length === 0) {
-    // El HTML se guarda primero; la captura es solo evidencia y no debe tumbar la pasada (p. ej. "waiting for fonts to load").
-    await writeFile(`${DEBUG_DIR}/blocked.html`, html);
-    await page
-      .screenshot({ path: `${DEBUG_DIR}/blocked.png`, timeout: 8000 })
-      .catch((e) => console.error(`[debug] no se pudo guardar blocked.png: ${(e as Error).message.split("\n")[0]}`));
-    console.error(`[bloqueo?] señales=${blockedSignals.join(",") || "ninguna"} listings=${listings.length} HTTP=${mainStatus}`);
+async function finish() {
+  const { listings, discarded } = summarize();
+  const relevant = listings.filter((l) => l.source === "pickers").length;
+  const p = page;
+  const html = p ? await p.content().catch(() => "") : "";
+  const onCh = p ? await looksLikeChallenge(p) : false;
+  const httpStatus = onCh ? 403 : (search.status ?? (search.pagesVisited ? 200 : null));
+  if (search.statusSource === "none" && search.pagesVisited) search.statusSource = "inferred";
+  const blockedSignals = [httpStatus === 403 && "HTTP 403", /datadome/i.test(html) && "DataDome", onCh && "Cloudflare challenge"].filter(Boolean) as string[];
+  const d = discovery;
+  const errors = d ? Math.max(0, Object.values(d.stats.errors).reduce((a, b) => a + b, 0) - (d.stats.staleKnownErrors ?? 0)) : 0;
+  let outcome: PocOutcome;
+  if (abortReason && !d) outcome = "timeout";
+  else if (blockedSignals.length) outcome = "blocked";
+  else if (fatal) outcome = fatal.outcome;
+  // 0 listings por un corte del recorrido NO es "la página cambió": se informa la causa real.
+  else if (relevant === 0 && d?.truncated === "rate-limited") outcome = "blocked";
+  else if (relevant === 0 && (abortReason || d?.truncated === "aborted" || d?.truncated === "deadline")) outcome = "timeout";
+  else if (relevant === 0) outcome = httpStatus === 200 ? "no-results" : "network-error";
+  else if (d?.truncated || (d && d.stats.requested && errors / d.stats.requested > 0.1) || navigationErrors.length) outcome = "partial";
+  else outcome = "ok";
+
+  const byRam: Record<string, number> = {};
+  const minPriceByRam: Record<string, number> = {};
+  for (const e of d?.explored ?? []) byRam[String(e.ram ?? "?")] = (byRam[String(e.ram ?? "?")] ?? 0) + 1;
+  for (const l of listings) {
+    const ram = String(l.pickerSpecs?.memory?.match(/\d+/)?.[0] ?? ramFromSlug(l.url.match(/\/p\/([^/]+)/)?.[1] ?? "") ?? "?");
+    if (l.priceUsd != null && !(minPriceByRam[ram] <= l.priceUsd)) minPriceByRam[ram] = l.priceUsd;
   }
+  const evidence = outcome !== "ok" || (BASELINE != null && relevant < BASELINE * 0.5);
+  if (p && (evidence || listings.length === 0)) {
+    // El HTML se guarda primero; la captura es solo evidencia y no debe tumbar la pasada (p. ej. "waiting for fonts to load").
+    const stem = blockedSignals.length || listings.length === 0 ? `${DEBUG_DIR}/blocked` : `${DEBUG_DIR}/evidence-${query.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`;
+    await writeFile(`${stem}.html`, html).catch(() => {});
+    await p.screenshot({ path: `${stem}.png`, timeout: 8000 }).catch((e) => console.error(`[debug] no se pudo guardar ${stem}.png: ${firstLine(e)}`));
+    console.error(`[evidencia] ${stem}.html/png · outcome=${outcome} señales=${blockedSignals.join(",") || "ninguna"} listings=${relevant}${BASELINE ? ` (habitual ~${BASELINE})` : ""} HTTP=${httpStatus}`);
+  }
+  mark("total");
 
-  await writeFile(`${DEBUG_DIR}/network-json.json`, JSON.stringify(netLog, null, 2));
   const output = {
+    runId: env.POC_RUN_ID ?? null,
     query,
     searchUrl,
-    httpStatus: mainStatus,
+    httpStatus,
     blocked: blockedSignals.length > 0,
     blockedSignals,
-    diagnostics: { networkJsonSaved: netLog.length, algoliaHits: algoliaHits.length, seedProducts: seeds.size, productsExplored: seen.size, documentStatuses: statuses.slice(0, 8) },
+    outcome,
+    phase,
+    error: fatal?.error ?? (abortReason ? `abortado (${abortReason})` : null),
+    diagnostics: {
+      networkJsonSaved: netLog.length,
+      algoliaHits: algoliaHits.length,
+      seedProducts: d ? d.explored.filter((e) => e.source !== "edge" && e.source !== "alias").length : 0,
+      productsExplored: d?.explored.length ?? 0,
+      documentStatuses: statuses.slice(-12),
+      algolia: { responses: algoliaResponses, hits: algoliaHits.length, nbHits: algoliaNbHits, hitsMatching: algoliaHits.filter((h) => family(h.hit.link_grade_v2?.params?.slugV2 ?? "")).length },
+      seeds: d ? Object.fromEntries(["algolia", "ssr", "extra-query", "known"].map((s) => [s, d.explored.filter((e) => e.source === s).length])) : {},
+      search: { ...search, extraQueries: extra },
+      challenge: challenges,
+      navigationErrors,
+      bfs: d
+        ? {
+            maxProducts: MAX_PRODUCTS,
+            explored: d.explored.length,
+            truncated: d.truncated,
+            queueRemaining: d.frontier.length,
+            frontierCheapest: d.frontier.slice(0, 20),
+            exploredByRam: byRam,
+            minPriceByRam,
+            ...d.stats,
+          }
+        : null,
+      relevantListings: relevant,
+      timings,
+    },
+    explored: d?.explored ?? [],
+    frontier: d?.frontier ?? [],
     totalListings: listings.length,
     totalDiscarded: discarded.length,
     listings,
     discarded,
   };
-  await writeFile(`${DEBUG_DIR}/poc-results.json`, JSON.stringify(output, null, 2));
-  const slim = (l: Listing) => ({ title: l.title, priceUsd: l.priceUsd, condition: l.condition, url: l.url });
-  console.log(JSON.stringify({ ...output, listings: listings.slice(0, 12).map(slim), discarded: discarded.slice(0, 5) }, null, 2));
-  console.error(`[final] URL=${page.url()} status=${mainStatus}`);
-  await context.close();
+  await mkdir(dirname(OUT), { recursive: true });
+  await writeFile(NET_OUT, JSON.stringify(netLog, null, 2)).catch(() => {});
+  await writeFile(OUT, JSON.stringify(output, null, 2));
+  if (OUT !== `${DEBUG_DIR}/poc-results.json`) await writeFile(`${DEBUG_DIR}/poc-results.json`, JSON.stringify(output, null, 2)).catch(() => {});
+  const slim = (l: Listing) => ({ title: l.title, priceUsd: l.priceUsd, condition: l.condition, url: l.url, cosmeticNote: l.cosmeticNote ?? undefined });
+  console.log(JSON.stringify({ ...output, explored: undefined, frontier: undefined, listings: listings.slice(0, 12).map(slim), discarded: discarded.slice(0, 5) }, null, 2));
+  console.error(`[final] outcome=${outcome} URL=${search.finalUrl} status=${httpStatus} listings=${relevant} más barato por RAM=${JSON.stringify(minPriceByRam)}`);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+let exitCode = 0;
+try {
+  await main();
+} catch (e) {
+  fatal ??= { outcome: classify(String((e as Error).message), phase), error: firstLine(e) };
+  console.error(`[error] ${phase}:`, (e as Error).message);
+} finally {
+  try {
+    await finish();
+  } catch (e) {
+    console.error("[error] no se pudo escribir el resultado:", e);
+    exitCode = 1;
+  }
+  await (context as BrowserContext | null)?.close().catch(() => {});
+}
+process.exit(exitCode);

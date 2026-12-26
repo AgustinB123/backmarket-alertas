@@ -19,11 +19,22 @@ function Optional({ label, hint, value, onChange, placeholder, step = "1", min }
   );
 }
 
+function MinToggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label className="mt-1 flex items-center gap-1.5 text-xs text-slate-600">
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /> o más (si no, exacta)
+    </label>
+  );
+}
+
 export function RuleForm({ editing, onSave, onCancel }: { editing: RuleRow | null; onSave: (r: RuleInput) => Promise<void>; onCancel: () => void }) {
   const [query, setQuery] = useState(editing?.search_query ?? "MacBook Pro M1 Pro");
   const [ram, setRam] = useState(editing?.ram_gb != null ? String(editing.ram_gb) : "");
   const [screen, setScreen] = useState(editing?.screen_inch != null ? String(editing.screen_inch) : "");
   const [storage, setStorage] = useState(editing?.storage_gb != null ? String(editing.storage_gb) : "");
+  // "o más": por defecto activado en reglas nuevas (un 32 GB cumple "16 GB o más"); al editar se respeta lo guardado.
+  const [ramMin, setRamMin] = useState(editing ? Boolean(editing.ram_min) : true);
+  const [storageMin, setStorageMin] = useState(editing ? Boolean(editing.storage_min) : true);
   const [excluded, setExcluded] = useState(editing?.excluded_terms.join(", ") ?? "");
   const [max, setMax] = useState(editing ? String(editing.max_price_usd) : "");
   const [active, setActive] = useState(editing?.active ?? true);
@@ -35,7 +46,7 @@ export function RuleForm({ editing, onSave, onCancel }: { editing: RuleRow | nul
     setBusy(true);
     setError(null);
     try {
-      await onSave({ search_query: query, ram_gb: num(ram), screen_inch: num(screen), storage_gb: num(storage), excluded_terms: split(excluded), max_price_usd: Number(max), active });
+      await onSave({ search_query: query, ram_gb: num(ram), ram_min: ramMin, screen_inch: num(screen), storage_gb: num(storage), storage_min: storageMin, excluded_terms: split(excluded), max_price_usd: Number(max), active });
       if (!editing) {
         setRam("");
         setScreen("");
@@ -65,10 +76,17 @@ export function RuleForm({ editing, onSave, onCancel }: { editing: RuleRow | nul
       <fieldset className="space-y-3 rounded-lg bg-slate-50 p-3">
         <legend className="px-1 text-xs font-medium uppercase tracking-wide text-slate-500">Filtros de specs (dejá vacío para no filtrar)</legend>
         <div className="grid grid-cols-2 gap-3">
-          <Optional label="Memoria RAM (GB)" hint="ej. 16, 32" value={ram} onChange={setRam} placeholder="Cualquiera" min="1" />
+          <div>
+            <Optional label="Memoria RAM (GB)" hint="ej. 16, 32" value={ram} onChange={setRam} placeholder="Cualquiera" min="1" />
+            <MinToggle checked={ramMin} onChange={setRamMin} />
+          </div>
           <Optional label="Pantalla (pulgadas)" hint="ej. 14, 16" value={screen} onChange={setScreen} placeholder="Cualquiera" step="0.1" min="5" />
         </div>
-        <Optional label="Almacenamiento (GB)" hint="ej. 512, 1024 (1 TB = 1024)" value={storage} onChange={setStorage} placeholder="Cualquiera" min="16" />
+        <div>
+          <Optional label="Almacenamiento (GB)" hint="ej. 512, 1024 (1 TB = 1024)" value={storage} onChange={setStorage} placeholder="Cualquiera" min="16" />
+          <MinToggle checked={storageMin} onChange={setStorageMin} />
+        </div>
+        <p className="text-xs text-slate-500">Poné la RAM, el SSD y la pantalla en estos campos, no en “Búsqueda”: escritos en la búsqueda pueden dejar afuera variantes (p. ej. las “with sticker marks”).</p>
       </fieldset>
 
       <label className="block text-sm">

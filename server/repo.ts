@@ -13,6 +13,9 @@ export function assertUuid(id: string): string {
   return id;
 }
 
+/** Tamaños de RAM que el normalizador reconoce (src/normalizer.ts VALID_RAM). */
+const VALID_RAM_GB = [4, 8, 16, 18, 24, 32, 36, 48, 64, 96, 128];
+
 /** Número opcional: vacío/null -> null; si viene, debe ser numérico y estar dentro de [min, max]. */
 function optionalNumber(v: unknown, name: string, min: number, max: number, integer: boolean): number | null {
   if (v == null || (typeof v === "string" && v.trim() === "")) return null;
@@ -25,7 +28,7 @@ function optionalNumber(v: unknown, name: string, min: number, max: number, inte
 }
 
 /** Valida y normaliza el cuerpo de una regla (nunca confiar en el cliente). */
-export function parseRuleInput(body: unknown): RuleInput {
+export function parseRuleInput(body: unknown, opts: { creating?: boolean } = {}): RuleInput {
   const b = (body ?? {}) as Record<string, unknown>;
   const search_query = typeof b.search_query === "string" ? b.search_query.trim().replace(/\s+/g, " ") : "";
   if (search_query.length < 2 || search_query.length > 120) throw new HttpError(400, "search_query debe tener entre 2 y 120 caracteres");
@@ -33,14 +36,22 @@ export function parseRuleInput(body: unknown): RuleInput {
   if (!Array.isArray(excluded) || excluded.length > 30 || excluded.some((x) => typeof x !== "string" || x.length > 60)) throw new HttpError(400, "excluded_terms inválido");
   const max_price_usd = Number(b.max_price_usd);
   if (!Number.isFinite(max_price_usd) || max_price_usd <= 0 || max_price_usd > 100_000) throw new HttpError(400, "max_price_usd debe ser un número entre 0 y 100000");
+  const ram_gb = optionalNumber(b.ram_gb, "Memoria RAM (GB)", 1, 512, true);
+  // Solo al crear: una regla vieja con otro valor tiene que poder pausarse/editarse igual.
+  if (opts.creating && ram_gb != null && !VALID_RAM_GB.includes(ram_gb))
+    throw new HttpError(400, `Memoria RAM (GB) debe ser uno de: ${VALID_RAM_GB.join(", ")} (otro valor nunca coincidiría con nada)`);
+  const storage_gb = optionalNumber(b.storage_gb, "Almacenamiento (GB)", 16, 16384, true);
   return {
     search_query,
     excluded_terms: [...new Set((excluded as string[]).map((x) => x.trim()).filter(Boolean))],
     max_price_usd: Math.round(max_price_usd * 100) / 100,
     active: b.active === undefined ? true : b.active === true,
-    ram_gb: optionalNumber(b.ram_gb, "Memoria RAM (GB)", 1, 512, true),
-    storage_gb: optionalNumber(b.storage_gb, "Almacenamiento (GB)", 16, 16384, true),
+    ram_gb,
+    storage_gb,
     screen_inch: optionalNumber(b.screen_inch, "Pantalla (pulgadas)", 5, 30, false),
+    // "o más": solo tiene sentido si hay valor; por defecto la RAM/SSD es exacta (como las reglas existentes).
+    ram_min: ram_gb != null && b.ram_min === true,
+    storage_min: storage_gb != null && b.storage_min === true,
   };
 }
 
